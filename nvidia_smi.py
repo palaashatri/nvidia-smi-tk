@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import ctypes
-import base64
 import csv
 import math
 import ntpath
 import os
 import platform
 import re
-import shutil
+import stat
 import subprocess
-import tempfile
 import time
 import uuid
 from collections.abc import Callable
@@ -25,6 +23,20 @@ COLOR_TEMP_WARN = 65
 COLOR_TEMP_DANGER = 80
 COLOR_POWER_WARN = 0.8
 COLOR_POWER_DANGER = 0.95
+
+# Time allowed for the user to answer a pkexec password prompt.
+AUTH_PROMPT_TIMEOUT = 120
+# Only these directories may supply a binary that is run with elevated rights.
+TRUSTED_UNIX_DIRECTORIES = (
+    "/usr/bin",
+    "/usr/sbin",
+    "/bin",
+    "/sbin",
+    "/usr/local/bin",
+    "/usr/lib/wsl/lib",
+    "/run/wrappers/bin",
+    "/run/current-system/sw/bin",
+)
 
 
 def parse_numeric(val: Any, default: Any = None, is_int: bool = False) -> Any:
@@ -245,6 +257,9 @@ def run_with_retry(
     for i in range(retries):
         try:
             return func()
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            # Retrying a hang or a missing binary only delays the diagnostic.
+            raise
         except Exception:
             if i == retries - 1:
                 raise
@@ -677,161 +692,63 @@ def _resolve_windows_nvidia_smi_path() -> str | None:
     return None
 
 
-def _get_windows_powershell_path() -> str | None:
-    """Resolve Windows PowerShell beneath the Windows system directory."""
-    system_directory = _get_windows_system_directory()
-    if not system_directory:
+def _is_root_controlled(path: str) -> bool:
+    """Return whether only root can replace the file at path."""
+    try:
+        info = os.stat(os.path.realpath(path))
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == 0
+        and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        and bool(info.st_mode & stat.S_IXUSR)
+    )
+
+
+def resolve_trusted_unix_executable(name: str) -> str | None:
+    """Find a root-controlled executable without consulting PATH."""
+    for directory in TRUSTED_UNIX_DIRECTORIES:
+        candidate = f"{directory}/{name}"
+        if _is_root_controlled(candidate):
+            return candidate
+    return None
+
+
+def get_default_power_limit(gpu_index: int, timeout: int = 5) -> float | None:
+    """Return the board's default power limit in watts, if reported."""
+    if isinstance(gpu_index, bool) or not isinstance(gpu_index, int) or gpu_index < 0:
         return None
-
+    creationflags = 0x08000000 if platform.system() == "Windows" else 0
     try:
-        candidate = ntpath.join(
-            system_directory,
-            "WindowsPowerShell",
-            "v1.0",
-            "powershell.exe",
+        output = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "-i",
+                str(gpu_index),
+                "--query-gpu=power.default_limit",
+                "--format=csv,noheader,nounits",
+            ],
+            encoding="utf-8",
+            stderr=subprocess.STDOUT,
+            creationflags=creationflags,
+            timeout=timeout,
         )
-        return (
-            candidate if ntpath.isabs(candidate) and os.path.isfile(candidate) else None
-        )
-    except (OSError, TypeError, ValueError):
+    except (subprocess.SubprocessError, OSError, ValueError):
         return None
+    value = parse_numeric(output.strip())
+    return value if value is not None and value > 0 else None
 
 
-def _powershell_single_quoted(value: str) -> str:
-    """Quote one literal for use as a PowerShell single-quoted string."""
-    return "'" + value.replace("'", "''") + "'"
-
-
-def _build_windows_capture_script(
-    executable: str, arguments: list[str], timeout: int, output_path: str
-) -> str:
-    """Build a fixed PowerShell process wrapper with redirected output streams."""
-    argument_string = subprocess.list2cmdline(arguments)
-    executable_literal = _powershell_single_quoted(executable)
-    argument_literal = _powershell_single_quoted(argument_string)
-    output_literal = _powershell_single_quoted(output_path)
-    timeout_ms = timeout * 1000
-    return f"""$exePath = {executable_literal}
-$nativeArguments = {argument_literal}
-$logPath = {output_literal}
-$timeoutMilliseconds = {timeout_ms}
-$process = $null
-$stdoutTask = $null
-$stderrTask = $null
-try {{
-    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
-    $startInfo.FileName = $exePath
-    $startInfo.Arguments = $nativeArguments
-    $startInfo.UseShellExecute = $false
-    $startInfo.CreateNoWindow = $true
-    $startInfo.RedirectStandardOutput = $true
-    $startInfo.RedirectStandardError = $true
-    $process = New-Object System.Diagnostics.Process
-    $process.StartInfo = $startInfo
-    if (-not $process.Start()) {{ throw 'Could not start nvidia-smi.' }}
-    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-    $stderrTask = $process.StandardError.ReadToEndAsync()
-
-    if (-not $process.WaitForExit($timeoutMilliseconds)) {{
-        $killDiagnostic = ''
-        try {{ $process.Kill() }} catch {{ $killDiagnostic = $_.Exception.Message }}
-        [void]$process.WaitForExit(5000)
-        [void]$stdoutTask.Wait(5000)
-        [void]$stderrTask.Wait(5000)
-        $stdout = if ($stdoutTask.IsCompleted) {{ $stdoutTask.Result }} else {{ '[stdout capture incomplete]' }}
-        $stderr = if ($stderrTask.IsCompleted) {{ $stderrTask.Result }} else {{ '[stderr capture incomplete]' }}
-        $diagnostic = "nvidia-smi timed out after $timeoutMilliseconds ms; command completion is unconfirmed.`r`nstdout:`r`n$stdout`r`nstderr:`r`n$stderr"
-        if ($killDiagnostic) {{ $diagnostic += "`r`nCould not stop nvidia-smi: $killDiagnostic" }}
-        [System.IO.File]::WriteAllText($logPath, $diagnostic, [System.Text.UTF8Encoding]::new($false))
-        exit 124
-    }}
-
-    $process.WaitForExit()
-    [void]$stdoutTask.Wait(5000)
-    [void]$stderrTask.Wait(5000)
-    $stdout = if ($stdoutTask.IsCompleted) {{ $stdoutTask.Result }} else {{ '[stdout capture incomplete]' }}
-    $stderr = if ($stderrTask.IsCompleted) {{ $stderrTask.Result }} else {{ '[stderr capture incomplete]' }}
-    $diagnostic = "stdout:`r`n$stdout`r`nstderr:`r`n$stderr"
-    [System.IO.File]::WriteAllText($logPath, $diagnostic, [System.Text.UTF8Encoding]::new($false))
-    exit $process.ExitCode
-}} catch {{
-    $diagnostic = "Could not run elevated nvidia-smi: " + ($_ | Out-String)
-    try {{ [System.IO.File]::WriteAllText($logPath, $diagnostic, [System.Text.UTF8Encoding]::new($false)) }} catch {{}}
-    exit 1
-}} finally {{
-    if ($process) {{ $process.Dispose() }}
-}}
-"""
-
-
-def _run_windows_elevated_with_capture(
-    executable: str, arguments: list[str], timeout: int
-) -> tuple[int | None, str, str | None]:
-    """Elevate nvidia-smi, return its native output, and clean temporary logs."""
-    powershell_path = _get_windows_powershell_path()
-    if not powershell_path:
-        return (
-            None,
-            "",
-            "Trusted Windows PowerShell was not found in the system directory.",
-        )
-    if not os.path.isabs(powershell_path):
-        return None, "", "Windows PowerShell path is not absolute."
-    if (
-        len(arguments) != 4
-        or arguments[0] != "-i"
-        or not arguments[1].isdigit()
-        or arguments[2] != "-pl"
-        or not arguments[3].isdigit()
-        or int(arguments[3]) <= 0
-    ):
-        return None, "Invalid GPU power-limit command arguments.", None
-
-    try:
-        temporary_directory = tempfile.mkdtemp(prefix="nvidia_smi_tk_power_")
-    except OSError as exc:
-        return None, "", f"Could not create temporary output capture: {exc}"
-
-    output_path = os.path.join(temporary_directory, "nvidia-smi-output.txt")
-    keep_temporary_directory = False
-    try:
-        script = _build_windows_capture_script(
-            executable, arguments, timeout, output_path
-        )
-        encoded_script = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-        powershell_arguments = [
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-            encoded_script,
-        ]
-        exit_code, elevation_error = _run_windows_elevated(
-            powershell_path, powershell_arguments, timeout + 10
-        )
-        try:
-            with open(output_path, "r", encoding="utf-8", errors="replace") as log:
-                diagnostic = log.read().strip()
-        except FileNotFoundError:
-            diagnostic = ""
-        except OSError as exc:
-            diagnostic = f"Could not read elevated nvidia-smi output: {exc}"
-
-        if elevation_error and any(
-            marker in elevation_error.lower()
-            for marker in ("unconfirmed", "timed out", "could not wait")
-        ):
-            keep_temporary_directory = True
-            elevation_error = (
-                f"{elevation_error}\n"
-                f"Temporary capture retained at {output_path} because the elevated "
-                "process may still be writing."
-            )
-        return exit_code, diagnostic, elevation_error
-    except (OSError, TypeError, ValueError) as exc:
-        return None, "", f"Could not prepare elevated nvidia-smi capture: {exc}"
-    finally:
-        if not keep_temporary_directory:
-            shutil.rmtree(temporary_directory, ignore_errors=True)
+def display_process_name(name: str) -> str:
+    """Return the file name of a process path; leave other names unchanged."""
+    if re.match(r"^(?:[A-Za-z]:\\|\\\\)", name):
+        return name.rstrip("\\").rsplit("\\", 1)[-1] or name
+    if name.startswith("/"):
+        program, separator, arguments = name.partition(" -")
+        base = program.rstrip("/").rsplit("/", 1)[-1]
+        return f"{base}{separator}{arguments}" if base else name
+    return name
 
 
 def set_power_limit(
@@ -899,9 +816,12 @@ def set_power_limit(
                 "or NVIDIA NVSMI installation directory.",
             )
     else:
-        executable = shutil.which("nvidia-smi")
+        executable = resolve_trusted_unix_executable("nvidia-smi")
         if not executable:
-            return False, "nvidia-smi was not found on PATH."
+            return (
+                False,
+                "A root-owned nvidia-smi was not found in the system directories.",
+            )
 
     arguments = ["-i", str(gpu_index), "-pl", str(command_limit)]
     command = [executable, *arguments]
@@ -929,14 +849,10 @@ def set_power_limit(
                 "permission" in error_output.lower()
                 or "administrator" in error_output.lower()
             ):
-                exit_code, elevated_output, elevation_error = (
-                    _run_windows_elevated_with_capture(executable, arguments, timeout)
+                exit_code, elevation_error = _run_windows_elevated(
+                    executable, arguments, timeout
                 )
-                diagnostics = "\n".join(
-                    part.strip()
-                    for part in (elevated_output, error_output)
-                    if part and part.strip()
-                )
+                diagnostics = error_output
                 if elevation_error:
                     return False, f"{elevation_error}\n{diagnostics}".strip()
                 if exit_code is None:
@@ -977,21 +893,22 @@ def set_power_limit(
                         f"could not be confirmed as {command_limit} W (reported {actual}).\n"
                         f"{diagnostics}",
                     )
-                return (
-                    True,
-                    f"Power limit updated to {current_limit:.1f} W.\n{diagnostics}".strip(),
-                )
+                return True, f"Power limit updated to {current_limit:.1f} W."
             return False, error_output or "Failed to set power limit."
         except subprocess.TimeoutExpired:
             return False, "nvidia-smi timed out; command completion is unconfirmed."
         except (subprocess.SubprocessError, OSError, ValueError) as exc:
             return False, str(exc)
 
-    pkexec_path = shutil.which("pkexec")
+    pkexec_path = resolve_trusted_unix_executable("pkexec")
     if pkexec_path:
         command = [pkexec_path, executable, *arguments]
+        timeout = max(timeout, AUTH_PROMPT_TIMEOUT)
     else:
-        command = ["sudo", "-n", executable, *arguments]
+        sudo_path = resolve_trusted_unix_executable("sudo")
+        if not sudo_path:
+            return False, "Elevation required. Install pkexec (polkit) or sudo."
+        command = [sudo_path, "-n", executable, *arguments]
 
     try:
         result = subprocess.run(

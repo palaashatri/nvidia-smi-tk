@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import base64
 import ctypes
 import json
-import re
 import subprocess
 import tempfile
 import unittest
@@ -247,7 +245,9 @@ class PowerLimitRegressionTests(unittest.TestCase):
                 side_effect=lambda path: path.casefold() == trusted.casefold(),
             ),
             patch.object(
-                nvidia_smi.shutil, "which", return_value=path_executable
+                nvidia_smi,
+                "resolve_trusted_unix_executable",
+                return_value=path_executable,
             ) as which,
             patch.object(
                 nvidia_smi.subprocess, "run", return_value=self._successful_process()
@@ -284,8 +284,8 @@ class PowerLimitRegressionTests(unittest.TestCase):
                 {"ProgramFiles": r"C:\Users\user\spoofed-program-files"},
             ),
             patch.object(
-                nvidia_smi.shutil,
-                "which",
+                nvidia_smi,
+                "resolve_trusted_unix_executable",
                 return_value=r"C:\Users\user\workspace\nvidia-smi.exe",
             ) as which,
             patch.object(
@@ -321,8 +321,8 @@ class PowerLimitRegressionTests(unittest.TestCase):
             ),
             patch.object(nvidia_smi.os.path, "isfile", return_value=False),
             patch.object(
-                nvidia_smi.shutil,
-                "which",
+                nvidia_smi,
+                "resolve_trusted_unix_executable",
                 return_value=r"C:\Users\user\workspace\nvidia-smi.exe",
             ) as which,
             patch.object(
@@ -337,8 +337,8 @@ class PowerLimitRegressionTests(unittest.TestCase):
             ) as run,
             patch.object(
                 nvidia_smi,
-                "_run_windows_elevated_with_capture",
-                return_value=(5, "elevated access denied", None),
+                "_run_windows_elevated",
+                return_value=(5, None),
             ) as elevated,
         ):
             ok, message = nvidia_smi.set_power_limit(
@@ -366,7 +366,7 @@ class PowerLimitRegressionTests(unittest.TestCase):
                 "isfile",
                 side_effect=lambda path: path.casefold() == trusted.casefold(),
             ),
-            patch.object(nvidia_smi.shutil, "which") as which,
+            patch.object(nvidia_smi, "resolve_trusted_unix_executable") as which,
             patch.object(
                 nvidia_smi.subprocess,
                 "run",
@@ -383,11 +383,15 @@ class PowerLimitRegressionTests(unittest.TestCase):
 
     def test_linux_power_set_timeout_marks_completion_unconfirmed(self) -> None:
         def executable_for(command: str) -> str | None:
-            return "/usr/bin/nvidia-smi" if command == "nvidia-smi" else None
+            return f"/usr/bin/{command}" if command != "pkexec" else None
 
         with (
             patch.object(nvidia_smi.platform, "system", return_value="Linux"),
-            patch.object(nvidia_smi.shutil, "which", side_effect=executable_for),
+            patch.object(
+                nvidia_smi,
+                "resolve_trusted_unix_executable",
+                side_effect=executable_for,
+            ),
             patch.object(
                 nvidia_smi.subprocess,
                 "run",
@@ -402,7 +406,7 @@ class PowerLimitRegressionTests(unittest.TestCase):
         self.assertIn("unconfirmed", message.lower())
         self.assertEqual(
             run.call_args.args[0],
-            ["sudo", "-n", "/usr/bin/nvidia-smi", "-i", "0", "-pl", "200"],
+            ["/usr/bin/sudo", "-n", "/usr/bin/nvidia-smi", "-i", "0", "-pl", "200"],
         )
 
     def test_non_finite_and_non_positive_power_limits_are_rejected(self) -> None:
@@ -417,74 +421,7 @@ class PowerLimitRegressionTests(unittest.TestCase):
                 self.assertTrue(message)
                 run.assert_not_called()
 
-    def test_windows_elevated_capture_reads_stdout_and_stderr_log(self) -> None:
-        executable = "C:\\Program Files\\Vendor\\O'Hare\\nvidia-smi.exe"
-        powershell = str(Path(tempfile.gettempdir()) / "powershell.exe")
-        seen: dict[str, str] = {}
-
-        def fake_elevated_run(
-            elevated_executable: str, arguments: list[str], timeout: int
-        ) -> tuple[int, None]:
-            self.assertEqual(elevated_executable, powershell)
-            self.assertGreater(timeout, 2)
-            encoded_command = arguments[arguments.index("-EncodedCommand") + 1]
-            script = base64.b64decode(encoded_command).decode("utf-16le")
-            self.assertIn("ProcessStartInfo", script)
-            self.assertIn("RedirectStandardOutput", script)
-            self.assertIn("RedirectStandardError", script)
-            self.assertIn("$timeoutMilliseconds = 2000", script)
-            self.assertIn("WaitForExit($timeoutMilliseconds)", script)
-            self.assertIn("O''Hare", script)
-            match = re.search(r"(?m)^\$logPath = '((?:''|[^'])*)'$", script)
-            self.assertIsNotNone(match)
-            assert match is not None
-            output_path = match.group(1).replace("''", "'")
-            seen["output_path"] = output_path
-            Path(output_path).write_text(
-                "stdout: nvidia-smi result\nstderr: elevated permission denied\n",
-                encoding="utf-8",
-            )
-            return 7, None
-
-        with (
-            patch.object(nvidia_smi.platform, "system", return_value="Windows"),
-            patch.object(
-                nvidia_smi, "_get_windows_powershell_path", return_value=powershell
-            ),
-            patch.object(
-                nvidia_smi, "_run_windows_elevated", side_effect=fake_elevated_run
-            ),
-        ):
-            exit_code, output, error = nvidia_smi._run_windows_elevated_with_capture(
-                executable, ["-i", "1", "-pl", "200"], timeout=2
-            )
-
-        self.assertEqual(exit_code, 7)
-        self.assertIn("stdout: nvidia-smi result", output)
-        self.assertIn("stderr: elevated permission denied", output)
-        self.assertIsNone(error)
-        self.assertFalse(Path(seen["output_path"]).exists())
-
-    def test_windows_elevated_capture_rejects_relative_powershell_path(self) -> None:
-        with (
-            patch.object(nvidia_smi.platform, "system", return_value="Windows"),
-            patch.object(
-                nvidia_smi,
-                "_get_windows_powershell_path",
-                return_value="powershell.exe",
-            ),
-            patch.object(nvidia_smi, "_run_windows_elevated") as elevate,
-        ):
-            exit_code, output, error = nvidia_smi._run_windows_elevated_with_capture(
-                "C:\\NVIDIA\\nvidia-smi.exe", ["-i", "0", "-pl", "200"], timeout=2
-            )
-
-        self.assertIsNone(exit_code)
-        self.assertEqual(output, "")
-        self.assertIn("not absolute", error or "")
-        elevate.assert_not_called()
-
-    def test_set_power_limit_reports_captured_elevated_error(self) -> None:
+    def test_set_power_limit_reports_failed_elevation(self) -> None:
         with (
             patch.object(nvidia_smi.platform, "system", return_value="Windows"),
             patch.object(
@@ -504,8 +441,8 @@ class PowerLimitRegressionTests(unittest.TestCase):
             ),
             patch.object(
                 nvidia_smi,
-                "_run_windows_elevated_with_capture",
-                return_value=(5, "elevated stderr: access denied", None),
+                "_run_windows_elevated",
+                return_value=(5, None),
             ) as elevated,
         ):
             ok, message = nvidia_smi.set_power_limit(
@@ -513,7 +450,7 @@ class PowerLimitRegressionTests(unittest.TestCase):
             )
 
         self.assertFalse(ok)
-        self.assertIn("elevated stderr: access denied", message)
+        self.assertIn("exited with code 5", message)
         self.assertIn("Insufficient Permissions", message)
         elevated.assert_called_once()
 
@@ -537,8 +474,8 @@ class PowerLimitRegressionTests(unittest.TestCase):
             ),
             patch.object(
                 nvidia_smi,
-                "_run_windows_elevated_with_capture",
-                return_value=(0, "elevated command complete", None),
+                "_run_windows_elevated",
+                return_value=(0, None),
             ),
             patch.object(
                 nvidia_smi,
@@ -698,8 +635,8 @@ class PowerLimitRegressionTests(unittest.TestCase):
             ),
             patch.object(
                 nvidia_smi,
-                "_run_windows_elevated_with_capture",
-                return_value=(0, "stdout: complete\nstderr:", None),
+                "_run_windows_elevated",
+                return_value=(0, None),
             ) as elevated,
             patch.object(
                 nvidia_smi,
@@ -713,7 +650,7 @@ class PowerLimitRegressionTests(unittest.TestCase):
 
         self.assertTrue(ok)
         self.assertIn("200", message)
-        self.assertIn("stdout: complete", message)
+        self.assertNotIn("Insufficient Permissions", message)
         elevated.assert_called_once_with(
             self._trusted_windows_executable(), ["-i", "1", "-pl", "200"], 15
         )
@@ -739,8 +676,8 @@ class PowerLimitRegressionTests(unittest.TestCase):
             ),
             patch.object(
                 nvidia_smi,
-                "_run_windows_elevated_with_capture",
-                return_value=(5, "stderr: elevated access denied", None),
+                "_run_windows_elevated",
+                return_value=(5, None),
             ),
             patch.object(nvidia_smi, "get_power_limits_checked") as query,
         ):
@@ -750,7 +687,7 @@ class PowerLimitRegressionTests(unittest.TestCase):
 
         self.assertFalse(ok)
         self.assertIn("5", message)
-        self.assertIn("elevated access denied", message)
+        self.assertIn("exited with code 5", message)
         self.assertIn("Insufficient Permissions", message)
         query.assert_not_called()
 

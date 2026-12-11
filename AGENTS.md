@@ -2,7 +2,7 @@
 
 A Tkinter desktop monitor for NVIDIA GPUs built on the `nvidia-smi` CLI: live utilisation, memory, temperature, power, clocks and fan, a process table with search, history graphs (matplotlib, optional), tray icon (pystray, optional), desktop alerts (plyer, optional), CSV/JSON export, dark mode, multi-GPU support, and power-limit adjustment.
 
-Code is organized with clear boundaries: `nvidia_smi.py` (queries/pure parsing), `config.py` (configuration persistence to `~/.nvidia_smi_tk_config.json`), `ui/` (modular GUI package: `app`, `dialogs`, `graphs`, `theme`, `tray`), and `App.py` (Tkinter GUI entrypoint).
+Code is organized with clear boundaries: `nvidia_smi.py` (queries/pure parsing), `nvml_backend.py` (optional NVML reader), `config.py` (configuration persistence to `~/.nvidia_smi_tk_config.json`), `ui/` (modular GUI package: `app`, `dialogs`, `graphs`, `theme`, `tray`), and `App.py` (Tkinter GUI entrypoint).
 
 ## Commands
 
@@ -11,7 +11,7 @@ python3 App.py                              # stdlib only; needs Tk (python3-tk 
 pip install -r requirements.txt             # optional extras: matplotlib, pillow, pystray, plyer
 python -m unittest discover -s tests -p "test_*.py" -v   # unit test suite (pure stdlib, no GPU needed)
 pytest tests/ -v                            # unit test suite via pytest
-python3 -m py_compile App.py config.py nvidia_smi.py     # smoke check syntax
+python3 -m py_compile App.py config.py nvidia_smi.py nvml_backend.py   # smoke check syntax
 pyinstaller --onefile --noconsole --name nvidia-smi-gui-monitor App.py   # what CI builds on Windows
 ```
 

@@ -14,6 +14,7 @@ matplotlib==3.10.7      # For historical graphs (optional)
 pillow==12.0.0          # For system tray icon (optional)
 pystray==0.19.5         # For system tray functionality (optional)
 plyer==2.1.0            # For desktop notifications (optional)
+nvidia-ml-py==13.620.70 # Read metrics via NVML without spawning nvidia-smi (optional)
 
 # System Requirements:
 # - Python 3.10 or higher

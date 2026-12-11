@@ -10,7 +10,11 @@ from tkinter import messagebox, ttk
 from typing import Any
 
 from config import save_config
-from nvidia_smi import get_power_limits_checked as get_power_limits, set_power_limit
+from nvidia_smi import (
+    get_default_power_limit,
+    get_power_limits_checked as get_power_limits,
+    set_power_limit,
+)
 from ui.theme import DARK_THEME, LIGHT_THEME
 
 
@@ -46,6 +50,12 @@ def _grab_when_viewable(dialog: tk.Toplevel) -> None:
         return
 
 
+def _apply_dialog_theme(parent_app: Any, dialog: Any) -> dict[str, str]:
+    theme = DARK_THEME if parent_app.config.get("dark_mode") else LIGHT_THEME
+    dialog.configure(bg=theme["bg"])
+    return theme
+
+
 def open_power_limit_window(parent_app: Any, initial_gpu_index: int = 0) -> None:
     """Open a GPU-specific dialog whose asynchronous work stays with it."""
     dialog = tk.Toplevel(parent_app.root)
@@ -53,8 +63,7 @@ def open_power_limit_window(parent_app: Any, initial_gpu_index: int = 0) -> None
     dialog.resizable(False, False)
     _grab_when_viewable(dialog)
 
-    theme = DARK_THEME if parent_app.config["dark_mode"] else LIGHT_THEME
-    dialog.configure(bg=theme["bg"])
+    theme = _apply_dialog_theme(parent_app, dialog)
 
     detected_gpus = list(parent_app.current_gpus or [])
     if not detected_gpus:
@@ -105,12 +114,10 @@ def open_power_limit_window(parent_app: Any, initial_gpu_index: int = 0) -> None
     info_frame = ttk.Frame(main_frame, style="Card.TFrame")
     info_frame.pack(fill="x", pady=(0, 15), ipady=10, ipadx=10)
     cur_label = ttk.Label(
-        info_frame, text="Fetching power limits...", font=("Segoe UI Semibold", 10)
+        info_frame, text="Fetching power limits...", style="Value.TLabel"
     )
     cur_label.pack(pady=3)
-    range_label = ttk.Label(
-        info_frame, text="", font=("Segoe UI", 9), foreground=theme["muted"]
-    )
+    range_label = ttk.Label(info_frame, text="", style="Metric.TLabel")
     range_label.pack(pady=3)
 
     ttk.Label(main_frame, text="New Power Limit (Watts):", font=("Segoe UI", 9)).pack(
@@ -160,6 +167,7 @@ def open_power_limit_window(parent_app: Any, initial_gpu_index: int = 0) -> None
         enabled = is_open() and limits_ready and not applying
         entry.config(state="normal" if enabled else "disabled")
         apply_button.config(state="normal" if enabled else "disabled")
+        reset_button.config(state="normal" if enabled else "disabled")
         if combo is not None:
             combo.config(state="disabled" if applying or not is_open() else "readonly")
 
@@ -266,7 +274,7 @@ def open_power_limit_window(parent_app: Any, initial_gpu_index: int = 0) -> None
 
         schedule(poll_result)
 
-    def apply_limit() -> None:
+    def apply_limit(use_default: bool = False) -> None:
         nonlocal applying
         if not is_open() or applying:
             return
@@ -275,14 +283,16 @@ def open_power_limit_window(parent_app: Any, initial_gpu_index: int = 0) -> None
                 "Wait for valid GPU power limits before applying.", theme["danger"]
             )
             return
-        try:
-            value = float(entry.get().strip())
-        except (TypeError, ValueError):
-            set_message("Invalid input - enter a finite number.", theme["danger"])
-            return
-        if not math.isfinite(value):
-            set_message("Invalid input - enter a finite number.", theme["danger"])
-            return
+        value: float | None = None
+        if not use_default:
+            try:
+                value = float(entry.get().strip())
+            except (TypeError, ValueError):
+                set_message("Invalid input - enter a finite number.", theme["danger"])
+                return
+            if not math.isfinite(value):
+                set_message("Invalid input - enter a finite number.", theme["danger"])
+                return
 
         minimum = limits["min"]
         maximum = limits["max"]
@@ -292,7 +302,7 @@ def open_power_limit_window(parent_app: Any, initial_gpu_index: int = 0) -> None
             )
             update_controls()
             return
-        if value < minimum or value > maximum:
+        if value is not None and (value < minimum or value > maximum):
             set_message(
                 f"Value must be between {minimum:.1f} and {maximum:.1f} W",
                 theme["danger"],
@@ -312,8 +322,17 @@ def open_power_limit_window(parent_app: Any, initial_gpu_index: int = 0) -> None
 
         def worker() -> None:
             try:
+                target = value
+                if target is None:
+                    target = get_default_power_limit(gpu_index)
+                if target is None:
+                    apply_result["value"] = (
+                        False,
+                        "The default power limit is not reported for this GPU.",
+                    )
+                    return
                 apply_result["value"] = set_power_limit(
-                    value,
+                    target,
                     gpu_index=gpu_index,
                     min_limit=minimum,
                     max_limit=maximum,
@@ -399,6 +418,13 @@ def open_power_limit_window(parent_app: Any, initial_gpu_index: int = 0) -> None
         command=apply_limit,
     )
     apply_button.pack(side="left", padx=5)
+    reset_button = ttk.Button(
+        button_frame,
+        text="Reset to Default",
+        state="disabled",
+        command=lambda: apply_limit(use_default=True),
+    )
+    reset_button.pack(side="left", padx=5)
     ttk.Button(button_frame, text="Cancel", command=close_dialog).pack(
         side="left", padx=5
     )
@@ -427,6 +453,7 @@ def open_refresh_rate_dialog(parent_app: Any) -> None:
     dialog = tk.Toplevel(parent_app.root)
     dialog.title("Adjust Refresh Rate")
     dialog.resizable(False, False)
+    _apply_dialog_theme(parent_app, dialog)
     _grab_when_viewable(dialog)
 
     current_sec = parent_app.config["refresh_rate"] / 1000
@@ -496,6 +523,7 @@ def open_alert_settings_dialog(parent_app: Any) -> None:
     dialog = tk.Toplevel(parent_app.root)
     dialog.title("Alert Settings")
     dialog.resizable(False, False)
+    theme = _apply_dialog_theme(parent_app, dialog)
     _grab_when_viewable(dialog)
 
     ttk.Label(
@@ -520,6 +548,14 @@ def open_alert_settings_dialog(parent_app: Any) -> None:
     ttk.Checkbutton(dialog, text="Enable Desktop Alerts", variable=enabled_var).pack(
         pady=10
     )
+    util_enabled_var = tk.BooleanVar(
+        value=parent_app.config.get("alert_util_enabled", False)
+    )
+    ttk.Checkbutton(
+        dialog,
+        text="Alert when utilization stays high for 60 seconds",
+        variable=util_enabled_var,
+    ).pack(padx=15)
 
     try:
         import plyer  # noqa: F401
@@ -528,7 +564,7 @@ def open_alert_settings_dialog(parent_app: Any) -> None:
             dialog,
             text="Note: Install 'plyer' for desktop notifications",
             font=("Segoe UI", 9, "italic"),
-            foreground="orange",
+            foreground=theme["warning"],
         ).pack()
 
     def apply():
@@ -555,6 +591,7 @@ def open_alert_settings_dialog(parent_app: Any) -> None:
                 "alert_temp": alert_temp,
                 "alert_util": alert_util,
                 "alert_enabled": bool(enabled_var.get()),
+                "alert_util_enabled": bool(util_enabled_var.get()),
             },
             "Alert settings updated.",
         )
