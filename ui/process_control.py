@@ -2,46 +2,74 @@
 
 from __future__ import annotations
 
-import csv
+import ctypes
 import os
 import platform
 import signal
 import subprocess
+from ctypes import wintypes
+
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_ERROR_INVALID_PARAMETER = 87
+_STILL_ACTIVE = 259
 
 
-def _no_window() -> int:
-    return 0x08000000 if platform.system() == "Windows" else 0
+class IdentityUnknown(OSError):
+    """The process could not be inspected, so it may or may not be running."""
+
+
+def _windows_identity(pid: int) -> str | None:
+    """Return the process creation time, read in-process so Tk never waits."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [
+        ctypes.POINTER(wintypes.FILETIME)
+    ] * 4
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == _ERROR_INVALID_PARAMETER:  # no process has this PID
+            return None
+        raise IdentityUnknown(f"OpenProcess failed (Windows error {error})")
+    try:
+        exit_code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            raise IdentityUnknown("GetExitCodeProcess failed")
+        if exit_code.value != _STILL_ACTIVE:
+            return None
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel32.GetProcessTimes(handle, *map(ctypes.byref, times)):
+            raise IdentityUnknown("GetProcessTimes failed")
+        created = times[0]
+        return f"{created.dwHighDateTime}:{created.dwLowDateTime}"
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def process_identity(pid: int) -> str | None:
     """Return a token for the running process, or None once it has gone.
 
-    Comparing tokens avoids force-killing an unrelated process that reused the PID.
+    The token is the start time, so a process that reuses the PID differs.
+    Raises IdentityUnknown when that cannot be determined.
     """
-    system = platform.system()
-    if system == "Windows":
-        try:
-            output = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                capture_output=True,
-                text=True,
-                check=True,
-                creationflags=_no_window(),
-                timeout=10,
-            ).stdout
-        except (subprocess.SubprocessError, OSError):
-            return None
-        for row in csv.reader(output.splitlines()):
-            if len(row) > 1 and row[1] == str(pid):
-                return row[0]
-        return None
+    if platform.system() == "Windows":
+        return _windows_identity(pid)
     try:
         with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as stream:
             fields = stream.read().rsplit(")", 1)[1].split()
-    except (OSError, IndexError):
+        state, started = fields[0], fields[19]
+    except (FileNotFoundError, ProcessLookupError):
         return None
-    # fields[0] is the state; fields[19] is the start time.
-    return None if fields[0] == "Z" else fields[19]
+    except (OSError, IndexError) as exc:
+        raise IdentityUnknown(f"Could not inspect process {pid}") from exc
+    return None if state == "Z" else started
 
 
 def stop_process(pid: int, force: bool = False) -> None:
@@ -54,7 +82,7 @@ def stop_process(pid: int, force: bool = False) -> None:
             command,
             check=True,
             capture_output=True,
-            creationflags=_no_window(),
+            creationflags=0x08000000,
             timeout=10,
         )
         return

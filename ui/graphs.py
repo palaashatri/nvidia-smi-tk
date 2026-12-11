@@ -40,31 +40,50 @@ class HistoryGraphWindow:
         self.window: tk.Toplevel | None = None
         self._after_id: str | None = None
         self._selector: Any = None
+        # The chosen GPU is remembered by history key, not by list position.
+        self._selected_key: str | None = None
+        self._shown_keys: list[str] = []
+
+    def _keys(self) -> list[str]:
+        histories = getattr(self.parent, "gpu_history", {})
+        return sorted(histories, key=lambda key: histories[key]["index"])
+
+    def _current_key(self) -> str | None:
+        if self._selector is not None:
+            position = self._selector.current()
+            if 0 <= position < len(self._shown_keys):
+                return self._shown_keys[position]
+        return self._selected_key
 
     def _histories(self) -> list[dict[str, Any]]:
         histories = getattr(self.parent, "gpu_history", {})
         return sorted(histories.values(), key=lambda entry: entry["index"])
 
     def _selected_series(self) -> dict[str, Any]:
-        entries = self._histories()
-        if not entries:
+        keys = self._keys()
+        if not keys:
             return self.parent.history_data
-        position = self._selector.current() if self._selector is not None else 0
-        return entries[max(0, position)]["series"]
+        key = self._current_key()
+        self._selected_key = key if key in keys else keys[0]
+        return self.parent.gpu_history[self._selected_key]["series"]
 
     def _sync_selector(self, before: Any) -> None:
         """Offer a GPU chooser once more than one GPU has history."""
         entries = self._histories()
         if len(entries) < 2:
             return
+        key = self._current_key()
         if self._selector is None:
             self._selector = ttk.Combobox(self.window, state="readonly", width=45)
             self._selector.pack(before=before, padx=10, pady=6)
-        names = [f"GPU {e['index']}: {e['name']}" for e in entries]
-        if list(self._selector.cget("values")) != names:
-            position = max(0, self._selector.current())
-            self._selector.configure(values=names)
-            self._selector.current(min(position, len(names) - 1))
+            self._shown_keys = []
+        keys = self._keys()
+        if keys != self._shown_keys:
+            self._shown_keys = keys
+            self._selector.configure(
+                values=[f"GPU {e['index']}: {e['name']}" for e in entries]
+            )
+            self._selector.current(keys.index(key) if key in keys else 0)
 
     def show(self) -> None:
         if not _load_matplotlib():
@@ -82,6 +101,7 @@ class HistoryGraphWindow:
         self.window.title("GPU History Graphs")
         self.window.geometry("1000x700")
         self._selector = None
+        self._selected_key = None
 
         theme = DARK_THEME if self.parent.config["dark_mode"] else LIGHT_THEME
         if hasattr(self.window, "configure"):

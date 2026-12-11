@@ -17,7 +17,7 @@ from config import DEFAULT_CONFIG
 from ui import graphs, process_table
 from ui.app import UTIL_ALERT_SUSTAIN_SECONDS, GPUMonitorApp
 from ui.history import new_series
-from ui.process_control import process_identity, stop_process
+from ui.process_control import IdentityUnknown, process_identity, stop_process
 from ui.theme import DARK_THEME, LIGHT_THEME
 
 
@@ -114,6 +114,96 @@ class BackendFixTests(unittest.TestCase):
             self.assertEqual(nvidia_smi.display_process_name(full), short)
 
 
+class ReviewBackendTests(unittest.TestCase):
+    def test_failed_default_query_keeps_the_driver_message(self) -> None:
+        error = subprocess.CalledProcessError(9, "nvidia-smi", output="driver gone")
+        with patch.object(nvidia_smi.subprocess, "check_output", side_effect=error):
+            with self.assertRaisesRegex(nvidia_smi.PowerLimitQueryError, "driver gone"):
+                nvidia_smi.get_default_power_limit(0)
+
+    def test_fractional_watts_reach_the_command(self) -> None:
+        completed = subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
+        with (
+            patch.object(nvidia_smi.platform, "system", return_value="Linux"),
+            patch.object(
+                nvidia_smi,
+                "resolve_trusted_unix_executable",
+                side_effect=lambda name: f"/usr/bin/{name}",
+            ),
+            patch.object(nvidia_smi.subprocess, "run", return_value=completed) as run,
+        ):
+            ok, _message = nvidia_smi.set_power_limit(
+                100.5, min_limit=100.5, max_limit=300.0
+            )
+        self.assertTrue(ok)
+        self.assertEqual(run.call_args.args[0][-1], "100.5")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "POSIX permissions")
+class TrustedPathTests(unittest.TestCase):
+    def _trusted(self, tree: dict, links: dict | None = None) -> bool:
+        links = links or {}
+
+        def info(path):
+            uid, mode = tree[path]
+            return types.SimpleNamespace(st_uid=uid, st_mode=mode)
+
+        def follow(path):
+            return info(links.get(path, path))
+
+        with (
+            patch.object(nvidia_smi.os, "stat", side_effect=follow),
+            patch.object(nvidia_smi.os, "lstat", side_effect=info),
+            patch.object(nvidia_smi.os, "readlink", side_effect=links.__getitem__),
+            patch.object(
+                nvidia_smi.os.path, "realpath", side_effect=lambda p: links.get(p, p)
+            ),
+        ):
+            return nvidia_smi._is_root_controlled("/usr/bin/tool")
+
+    def test_every_directory_and_link_must_be_root_only(self) -> None:
+        directory, program, link = 0o040755, 0o100755, 0o120777
+        good = {
+            "/": (0, directory),
+            "/usr": (0, directory),
+            "/usr/bin": (0, directory),
+            "/usr/bin/tool": (0, program),
+        }
+        self.assertTrue(self._trusted(good))
+        self.assertFalse(self._trusted({**good, "/usr/bin": (0, 0o040775)}))
+        self.assertFalse(self._trusted({**good, "/usr": (1000, directory)}))
+
+        linked = {
+            **good,
+            "/usr/bin/tool": (0, link),
+            "/opt": (0, 0o040777),
+            "/opt/tool": (0, program),
+        }
+        links = {"/usr/bin/tool": "/opt/tool"}
+        self.assertFalse(self._trusted(linked, links))
+        self.assertTrue(self._trusted({**linked, "/opt": (0, directory)}, links))
+
+
+class ProcessIdentityTests(unittest.TestCase):
+    """Runs on Windows CI too, which exercises the ctypes lookup."""
+
+    def test_identity_is_stable_unique_and_gone_after_exit(self) -> None:
+        command = [sys.executable, "-c", "import time; time.sleep(30)"]
+        first = subprocess.Popen(command)
+        time.sleep(0.2)
+        second = subprocess.Popen(command)
+        try:
+            token = process_identity(first.pid)
+            self.assertIsNotNone(token)
+            self.assertEqual(process_identity(first.pid), token)
+            self.assertNotEqual(process_identity(second.pid), token)
+        finally:
+            for child in (first, second):
+                child.kill()
+                child.wait(timeout=5)
+        self.assertIsNone(process_identity(first.pid))
+
+
 class FakeNvml:
     NVML_TEMPERATURE_GPU = 0
     NVML_CLOCK_GRAPHICS = 0
@@ -185,6 +275,13 @@ class NvmlReaderTests(unittest.TestCase):
             _gpus, processes = reader.read()
         self.assertEqual([p["mem"] for p in processes], ["512", "N/A"])
 
+    def test_failed_process_query_is_not_reported_as_no_processes(self) -> None:
+        class OldDriver(FakeNvml):
+            def nvmlDeviceGetComputeRunningProcesses(self, _handle):
+                raise self.NVMLError("function not found")
+
+        self.assertIsNone(nvml_backend.NvmlReader(OldDriver()).read())
+
     def test_failure_asks_for_the_cli_fallback(self) -> None:
         class Broken(FakeNvml):
             def nvmlDeviceGetCount(self):
@@ -253,6 +350,32 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(self._run(True, [start], [99]), 0)
         self.assertEqual(self._run(True, [start, later], [99, 99]), 1)
         self.assertEqual(self._run(True, [start, start + 1, later], [99, 10, 99]), 0)
+
+
+class UtilTimerTests(unittest.TestCase):
+    def test_a_gap_in_readings_restarts_the_interval(self) -> None:
+        app = GPUMonitorApp.__new__(GPUMonitorApp)
+        app.config = {"alert_enabled": True, "alert_util_enabled": True}
+        app.last_alert_time = {}
+        sent = []
+        app._notify = lambda *args: sent.append(args)
+        busy = [{"index": 0, "utilization": 99}]
+        with patch("ui.app.PLYER_AVAILABLE", True):
+            for now, gpus in ((0, busy), (60, []), (61, busy)):
+                with patch("ui.app.time.time", return_value=10_000 + now):
+                    app.check_alerts(gpus)
+        self.assertEqual(sent, [])
+
+
+class GraphSelectionTests(unittest.TestCase):
+    def test_selection_follows_the_gpu_when_a_lower_index_appears(self) -> None:
+        parent = types.SimpleNamespace(
+            gpu_history={"b": {"index": 1, "series": "series-b"}}
+        )
+        window = graphs.HistoryGraphWindow(parent)
+        self.assertEqual(window._selected_series(), "series-b")
+        parent.gpu_history["a"] = {"index": 0, "series": "series-a"}
+        self.assertEqual(window._selected_series(), "series-b")
 
 
 class NotificationFailureTests(unittest.TestCase):
@@ -328,6 +451,24 @@ class ProcessControlTests(unittest.TestCase):
             app._offer_force_stop(123, "job", "old")
         ask.assert_not_called()
         stop.assert_not_called()
+
+    def test_failed_lookup_is_not_reported_as_ended_or_forced(self) -> None:
+        messages = []
+        app = GPUMonitorApp.__new__(GPUMonitorApp)
+        app.labels = {
+            "status": types.SimpleNamespace(
+                config=lambda **kw: messages.append(kw["text"])
+            )
+        }
+        with (
+            patch.object(
+                process_table, "process_identity", side_effect=IdentityUnknown
+            ),
+            patch.object(process_table, "stop_process") as stop,
+        ):
+            app._offer_force_stop(123, "job", "token")
+        stop.assert_not_called()
+        self.assertIn("Could not confirm", messages[0])
 
     def test_unknown_identity_is_not_reported_as_ended(self) -> None:
         messages = []
@@ -415,6 +556,14 @@ class RealWindowTests(unittest.TestCase):
         self.app._update_detail_output(self.report + "\nmore")
         self.root.update()
         self.assertAlmostEqual(text.yview()[0], before[0], delta=0.02)
+
+    def test_leaving_the_table_resets_the_hovered_row(self) -> None:
+        table = self.app.labels["proc_table"]
+        row = table.insert("", "end", values=("0", "1", "x", "1"))
+        self.app.hover_row = row
+        table.event_generate("<Leave>")
+        self.root.update()
+        self.assertIsNone(self.app.hover_row)
 
     def test_theme_toggle_repaints_every_plain_widget(self) -> None:
         self.app.toggle_theme()

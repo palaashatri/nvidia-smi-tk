@@ -550,7 +550,7 @@ class PowerLimitRegressionTests(unittest.TestCase):
     def test_command_value_is_checked_after_rounding(self) -> None:
         with patch.object(nvidia_smi.subprocess, "run") as run:
             ok, message = nvidia_smi.set_power_limit(
-                100.8, min_limit=100.0, max_limit=100.9
+                100.896, min_limit=100.0, max_limit=100.899
             )
 
         self.assertFalse(ok)

@@ -8,7 +8,7 @@ from tkinter import Menu, messagebox, ttk
 from typing import Any, Callable
 
 from nvidia_smi import display_process_name
-from ui.process_control import process_identity, stop_process
+from ui.process_control import IdentityUnknown, process_identity, stop_process
 
 _COLUMNS = {"GPU": 0, "PID": 1, "Name": 2, "Memory": 3}
 GRACE_PERIOD_MS = 3000
@@ -85,7 +85,7 @@ class ProcessTableMixin:
                 self.proc_context.grab_release()
 
         table.bind("<Motion>", self._on_process_tree_motion)
-        table.bind("<Leave>", lambda _event: self._hide_path_tooltip())
+        table.bind("<Leave>", lambda _event: self._clear_hover())
         table.bind("<Button-3>", show_context)
 
     def sort_treeview(self, col: str) -> None:
@@ -155,7 +155,14 @@ class ProcessTableMixin:
         if not messagebox.askyesno("End Task", f"End process {name} (PID {pid_text})?"):
             return
         pid = int(pid_text)
-        identity = process_identity(pid)
+        try:
+            identity = process_identity(pid)
+        except IdentityUnknown:
+            identity = None  # Ask politely, but never offer to force.
+        else:
+            if identity is None:
+                self.labels["status"].config(text=f"Process {pid} already exited")
+                return
         try:
             stop_process(pid)
         except subprocess.SubprocessError:
@@ -170,14 +177,23 @@ class ProcessTableMixin:
             GRACE_PERIOD_MS, lambda: self._offer_force_stop(pid, name, identity)
         )
 
-    def _offer_force_stop(self, pid: int, name: str, identity: str | None) -> None:
+    def _still_running(self, pid: int, identity: str | None) -> bool:
+        """Report the outcome unless the same process is confirmed alive."""
+        try:
+            current = None if identity is None else process_identity(pid)
+        except IdentityUnknown:
+            identity = None
         if identity is None:
-            self.labels["status"].config(
-                text=f"Could not confirm whether process {pid} exited"
-            )
-            return
-        if process_identity(pid) != identity:
-            self.labels["status"].config(text=f"Ended process {pid}")
+            message = f"Could not confirm whether process {pid} exited"
+        elif current != identity:
+            message = f"Ended process {pid}"
+        else:
+            return True
+        self.labels["status"].config(text=message)
+        return False
+
+    def _offer_force_stop(self, pid: int, name: str, identity: str | None) -> None:
+        if not self._still_running(pid, identity):
             return
         if not messagebox.askyesno(
             "Force End Task",
@@ -186,8 +202,7 @@ class ProcessTableMixin:
         ):
             return
         # The process may have exited while the question was open.
-        if process_identity(pid) != identity:
-            self.labels["status"].config(text=f"Ended process {pid}")
+        if not self._still_running(pid, identity):
             return
         try:
             stop_process(pid, force=True)
@@ -274,15 +289,7 @@ class ProcessTableMixin:
         row = tree.identify_row(event.y)
         if row == self.hover_row:
             return
-        self._hide_path_tooltip()
-        if self.hover_row:
-            try:
-                tags = [
-                    tag for tag in tree.item(self.hover_row, "tags") if tag != "hover"
-                ]
-                tree.item(self.hover_row, tags=tags)
-            except tk.TclError:
-                pass
+        self._clear_hover()
         self.hover_row = row
         if row:
             tags = list(tree.item(row, "tags"))
@@ -290,6 +297,19 @@ class ProcessTableMixin:
                 tags.append("hover")
             tree.item(row, tags=tags)
             self._show_path_tooltip(event, row)
+
+    def _clear_hover(self) -> None:
+        self._hide_path_tooltip()
+        if self.hover_row:
+            tree = self.labels["proc_table"]
+            try:
+                tags = [
+                    tag for tag in tree.item(self.hover_row, "tags") if tag != "hover"
+                ]
+                tree.item(self.hover_row, tags=tags)
+            except tk.TclError:
+                pass
+        self.hover_row = None
 
     def _show_path_tooltip(self, event: tk.Event, row: str) -> None:
         full = getattr(self, "_row_full_names", {}).get(row)

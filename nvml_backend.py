@@ -103,7 +103,9 @@ class NvmlReader:
             queries.append(nvml.nvmlDeviceGetGraphicsRunningProcesses)
         found: dict[int, Any] = {}
         for query in queries:
-            for process in self._optional(lambda: query(handle)) or []:
+            # A failed query must not look like "no processes": let it raise
+            # so that read() falls back to the CLI.
+            for process in query(handle):
                 if found.get(process.pid) is None:
                     found[process.pid] = process.usedGpuMemory
         rows = []

@@ -618,12 +618,15 @@ class GPUMonitorApp(GpuCardsMixin, ProcessTableMixin, HistoryMixin):
     def check_alerts(self, gpus: list[dict[str, Any]]) -> None:
         """Check all GPUs against configured alert thresholds."""
         if not self.config.get("alert_enabled", True) or not PLYER_AVAILABLE:
+            self._reset_util_timers()
             return
 
         now = time.time()
         alert_temp = self.config.get("alert_temp", 80)
         alert_util = self.config.get("alert_util", 90)
         high_since = self.__dict__.setdefault("_util_high_since", {})
+        for missing in set(high_since) - {gpu.get("index", 0) for gpu in gpus}:
+            del high_since[missing]
 
         for gpu in gpus:
             idx = gpu.get("index", 0)
@@ -652,6 +655,10 @@ class GPUMonitorApp(GpuCardsMixin, ProcessTableMixin, HistoryMixin):
                     f"GPU {idx} has been at or above {alert_util}% for "
                     f"{UTIL_ALERT_SUSTAIN_SECONDS} seconds",
                 )
+
+    def _reset_util_timers(self) -> None:
+        """A gap in readings ends any sustained-utilization interval."""
+        self.__dict__.pop("_util_high_since", None)
 
     def _notify(self, key: str, now: float, title: str, message: str) -> None:
         """Send one desktop notification per key every five minutes."""
@@ -803,6 +810,7 @@ class GPUMonitorApp(GpuCardsMixin, ProcessTableMixin, HistoryMixin):
             self._manual_refresh_pending = False
 
         if "error" in data_snapshot:
+            self._reset_util_timers()
             self.labels["gpu"].config(text=f"Error: {data_snapshot['error']}")
             self._schedule_gui_update(3000)
             return
@@ -816,6 +824,7 @@ class GPUMonitorApp(GpuCardsMixin, ProcessTableMixin, HistoryMixin):
         if gpus is None:
             gpu_output = data_snapshot.get("gpu_output", "")
             if gpu_output.startswith("Error"):
+                self._reset_util_timers()
                 self.labels["gpu"].config(text=gpu_output)
                 self.labels["status"].config(
                     text=f"Error at {timestamp.strftime('%H:%M:%S')}"
@@ -838,6 +847,7 @@ class GPUMonitorApp(GpuCardsMixin, ProcessTableMixin, HistoryMixin):
 
         time_str = timestamp.strftime("%H:%M:%S")
         if not gpus:
+            self._reset_util_timers()
             self.refresh_process_table(processes)
             self.labels["status"].config(
                 text=f"No NVIDIA GPUs detected · Last checked {time_str}"

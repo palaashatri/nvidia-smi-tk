@@ -692,18 +692,45 @@ def _resolve_windows_nvidia_smi_path() -> str | None:
     return None
 
 
+def _is_root_only_directory(path: str) -> bool:
+    """Check that path and every directory above it can be changed only by root."""
+    for start in (path, os.path.realpath(path)):
+        current = start
+        while True:
+            info = os.stat(current)
+            if info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                return False
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+    return True
+
+
 def _is_root_controlled(path: str) -> bool:
-    """Return whether only root can replace the file at path."""
+    """Return whether only root can replace the file that path leads to."""
+    current = path
     try:
-        info = os.stat(os.path.realpath(path))
+        # Follow symlinks one at a time so that every hop is checked.
+        for _hop in range(40):
+            directory = os.path.dirname(current)
+            if not _is_root_only_directory(directory):
+                return False
+            info = os.lstat(current)
+            if info.st_uid != 0:
+                return False
+            if not stat.S_ISLNK(info.st_mode):
+                return (
+                    stat.S_ISREG(info.st_mode)
+                    and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                    and bool(info.st_mode & stat.S_IXUSR)
+                )
+            current = os.path.normpath(
+                os.path.join(os.path.realpath(directory), os.readlink(current))
+            )
     except OSError:
         return False
-    return (
-        stat.S_ISREG(info.st_mode)
-        and info.st_uid == 0
-        and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-        and bool(info.st_mode & stat.S_IXUSR)
-    )
+    return False
 
 
 def resolve_trusted_unix_executable(name: str) -> str | None:
@@ -716,9 +743,12 @@ def resolve_trusted_unix_executable(name: str) -> str | None:
 
 
 def get_default_power_limit(gpu_index: int, timeout: int = 5) -> float | None:
-    """Return the board's default power limit in watts, if reported."""
+    """Return the board's default power limit in watts, or None if unsupported.
+
+    Raises PowerLimitQueryError, with the driver's output, if the query fails.
+    """
     if isinstance(gpu_index, bool) or not isinstance(gpu_index, int) or gpu_index < 0:
-        return None
+        raise PowerLimitQueryError("GPU index must be a non-negative integer.")
     creationflags = 0x08000000 if platform.system() == "Windows" else 0
     try:
         output = subprocess.check_output(
@@ -734,8 +764,13 @@ def get_default_power_limit(gpu_index: int, timeout: int = 5) -> float | None:
             creationflags=creationflags,
             timeout=timeout,
         )
-    except (subprocess.SubprocessError, OSError, ValueError):
-        return None
+    except subprocess.CalledProcessError as exc:
+        diagnostic = _subprocess_error_output(exc) or str(exc)
+        raise PowerLimitQueryError(
+            f"Default power-limit query failed.\n{diagnostic}"
+        ) from exc
+    except (subprocess.SubprocessError, OSError, ValueError) as exc:
+        raise PowerLimitQueryError(f"Default power-limit query failed: {exc}") from exc
     value = parse_numeric(output.strip())
     return value if value is not None and value > 0 else None
 
@@ -795,7 +830,7 @@ def set_power_limit(
 
     min_limit = float(min_limit)
     max_limit = float(max_limit)
-    command_limit = round(new_limit)
+    command_limit = round(new_limit, 2)
     if (
         new_limit < min_limit
         or new_limit > max_limit
@@ -823,7 +858,8 @@ def set_power_limit(
                 "A root-owned nvidia-smi was not found in the system directories.",
             )
 
-    arguments = ["-i", str(gpu_index), "-pl", str(command_limit)]
+    watts = f"{command_limit:.2f}".rstrip("0").rstrip(".")
+    arguments = ["-i", str(gpu_index), "-pl", watts]
     command = [executable, *arguments]
     creationflags = 0x08000000 if system == "Windows" else 0
 
