@@ -786,6 +786,32 @@ def display_process_name(name: str) -> str:
     return name
 
 
+POWER_LIMIT_CONFIRM_ATTEMPTS = 10
+POWER_LIMIT_CONFIRM_INTERVAL = 0.3
+
+
+def _read_back_power_limit(
+    gpu_index: int, expected: float, timeout: int
+) -> float | None:
+    """Read the power limit back, waiting briefly for the driver to apply it.
+
+    On a real RTX 3080 the first query right after an elevated ``-pl`` exits can
+    still report the old limit, so a single read-back reports a success as a failure.
+    """
+    current: float | None = None
+    for attempt in range(POWER_LIMIT_CONFIRM_ATTEMPTS):
+        current, _min_limit, _max_limit = get_power_limits_checked(
+            gpu_index=gpu_index, timeout=timeout
+        )
+        if current is not None and math.isclose(
+            current, expected, rel_tol=0.0, abs_tol=0.01
+        ):
+            return current
+        if attempt < POWER_LIMIT_CONFIRM_ATTEMPTS - 1:
+            time.sleep(POWER_LIMIT_CONFIRM_INTERVAL)
+    return current
+
+
 def set_power_limit(
     new_limit: float,
     gpu_index: int = 0,
@@ -904,8 +930,8 @@ def set_power_limit(
                         f"{diagnostics}",
                     )
                 try:
-                    current_limit, _min_limit, _max_limit = get_power_limits_checked(
-                        gpu_index=gpu_index, timeout=timeout
+                    current_limit = _read_back_power_limit(
+                        gpu_index, command_limit, timeout
                     )
                 except PowerLimitQueryError as exc:
                     return (

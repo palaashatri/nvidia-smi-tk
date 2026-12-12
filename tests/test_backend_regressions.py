@@ -656,6 +656,71 @@ class PowerLimitRegressionTests(unittest.TestCase):
         )
         query.assert_called_once_with(gpu_index=1, timeout=15)
 
+    def _elevated_windows_patches(self, readings):
+        return (
+            patch.object(nvidia_smi.platform, "system", return_value="Windows"),
+            patch.object(
+                nvidia_smi,
+                "_resolve_windows_nvidia_smi_path",
+                return_value=self._trusted_windows_executable(),
+            ),
+            patch.object(
+                nvidia_smi.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    args=["nvidia-smi"],
+                    returncode=1,
+                    stdout="",
+                    stderr="Insufficient Permissions",
+                ),
+            ),
+            patch.object(nvidia_smi, "_run_windows_elevated", return_value=(0, None)),
+            patch.object(nvidia_smi, "get_power_limits_checked", side_effect=readings),
+            patch.object(nvidia_smi.time, "sleep"),
+        )
+
+    def test_windows_elevated_readback_waits_for_driver_to_apply_limit(self) -> None:
+        # Seen on a real RTX 3080: the first query after the elevated command
+        # still reported the old limit, although the change was applied.
+        readings = [(320.0, 100.0, 370.0)] * 2 + [(300.0, 100.0, 370.0)]
+        patches = self._elevated_windows_patches(readings)
+        with (
+            patches[0],
+            patches[1],
+            patches[2],
+            patches[3],
+            patches[4] as query,
+            patches[5] as sleep,
+        ):
+            ok, message = nvidia_smi.set_power_limit(
+                300.0, min_limit=100.0, max_limit=370.0
+            )
+
+        self.assertTrue(ok, message)
+        self.assertIn("300", message)
+        self.assertEqual(query.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_windows_elevated_readback_gives_up_when_limit_never_changes(self) -> None:
+        readings = [(320.0, 100.0, 370.0)] * nvidia_smi.POWER_LIMIT_CONFIRM_ATTEMPTS
+        patches = self._elevated_windows_patches(readings)
+        with (
+            patches[0],
+            patches[1],
+            patches[2],
+            patches[3],
+            patches[4] as query,
+            patches[5],
+        ):
+            ok, message = nvidia_smi.set_power_limit(
+                300.0, min_limit=100.0, max_limit=370.0
+            )
+
+        self.assertFalse(ok)
+        self.assertIn("unconfirmed", message.lower())
+        self.assertIn("320.0 W", message)
+        self.assertEqual(query.call_count, nvidia_smi.POWER_LIMIT_CONFIRM_ATTEMPTS)
+
     def test_windows_elevated_nonzero_exit_is_not_success(self) -> None:
         with (
             patch.object(nvidia_smi.platform, "system", return_value="Windows"),
