@@ -546,6 +546,7 @@ class UiStateRegressionTests(unittest.TestCase):
         app.gpu_data_cache = {}
         app._cache_lock = threading.Lock()
         app.update_gui = lambda: None
+        app._detail_visible = True
 
         def query() -> tuple[str, str]:
             app.stop_update = True
@@ -572,6 +573,7 @@ class UiStateRegressionTests(unittest.TestCase):
         app.gpu_data_cache = {}
         app._cache_lock = threading.Lock()
         app.update_gui = lambda: None
+        app._detail_visible = True
 
         def query() -> tuple[str, str]:
             app.stop_update = True
@@ -1122,6 +1124,7 @@ class OptionalBackendTests(unittest.TestCase):
             with patch.dict(sys.modules, {"matplotlib": fake_matplotlib}):
                 try:
                     importlib.reload(graphs)
+                    graphs._load_matplotlib()
                 except RuntimeError as exc:
                     escaped_error = exc
                 backend_available = graphs.MATPLOTLIB_AVAILABLE

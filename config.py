@@ -18,6 +18,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "alert_temp": 80,
     "alert_util": 90,
     "alert_enabled": True,
+    "alert_util_enabled": False,
+    "close_to_tray": False,
+    "compact_cards": True,
 }
 
 _INTEGER_RANGES: dict[str, tuple[int, int]] = {
@@ -29,7 +32,14 @@ _INTEGER_RANGES: dict[str, tuple[int, int]] = {
     "alert_temp": (0, 150),
     "alert_util": (0, 100),
 }
-_BOOLEAN_FIELDS = {"dark_mode", "always_on_top", "alert_enabled"}
+_BOOLEAN_FIELDS = {
+    "dark_mode",
+    "always_on_top",
+    "alert_enabled",
+    "alert_util_enabled",
+    "close_to_tray",
+    "compact_cards",
+}
 
 
 def _is_valid_field(key: str, value: Any) -> bool:

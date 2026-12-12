@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import csv
-import json
-import os
+import ctypes
 import platform
 import queue
 import re
@@ -12,23 +10,20 @@ import subprocess
 import threading
 import time
 import tkinter as tk
-from collections import deque
+import tkinter.font as tkfont
 from datetime import datetime
-from tkinter import Menu, messagebox, ttk
-from typing import Any, Callable
+from tkinter import Menu, ttk
+from typing import Any
 
 from config import load_config, save_config
 from nvidia_smi import (
-    color_for_percent,
-    color_for_power,
-    color_for_temp,
-    format_memory,
-    format_power,
     get_full_output,
     get_nvidia_smi_output,
     parse_gpu_metrics,
     parse_processes,
 )
+from nvml_backend import NvmlReader
+from ui.cards import GpuCardsMixin
 from ui.dialogs import (
     open_alert_settings_dialog,
     open_power_limit_window,
@@ -36,11 +31,16 @@ from ui.dialogs import (
     show_about_dialog,
 )
 from ui.graphs import HistoryGraphWindow
+from ui.history import HistoryMixin, new_series
+from ui.process_table import ProcessTableMixin
 from ui.theme import DARK_THEME, LIGHT_THEME, create_tooltip
 from ui.tray import setup_tray_icon
 
 VERSION = "2.1.0"
-HISTORY_SIZE = 60
+# High utilization is normal in bursts; only alert when it persists.
+UTIL_ALERT_SUSTAIN_SECONDS = 60
+# After NVML fails, use nvidia-smi for this many refreshes before retrying.
+NVML_RETRY_CYCLES = 20
 
 try:
     from plyer import notification
@@ -50,7 +50,7 @@ except ImportError:
     PLYER_AVAILABLE = False
 
 
-class GPUMonitorApp:
+class GPUMonitorApp(GpuCardsMixin, ProcessTableMixin, HistoryMixin):
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.config = load_config()
@@ -68,13 +68,11 @@ class GPUMonitorApp:
         self.current_gpu_identity: tuple[tuple[Any, Any, Any], ...] = ()
         self.last_history_timestamp: datetime | None = None
 
-        self.history_data = {
-            "time": deque(maxlen=HISTORY_SIZE),
-            "utilization": deque(maxlen=HISTORY_SIZE),
-            "temperature": deque(maxlen=HISTORY_SIZE),
-            "power": deque(maxlen=HISTORY_SIZE),
-            "memory": deque(maxlen=HISTORY_SIZE),
-        }
+        self.history_data = new_series()
+        self.gpu_history: dict[str, dict[str, Any]] = {}
+        self._use_nvml = True
+        self._detail_visible = False
+        self._full_output_due = False
 
         self.gpu_data_cache: dict[str, Any] = {}
         self._cache_lock = threading.Lock()
@@ -102,7 +100,7 @@ class GPUMonitorApp:
         if self.config.get("always_on_top", False):
             self.root.attributes("-topmost", True)
 
-        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_window_close)
         self._tray_event_after_id = self.root.after(50, self._poll_tray_events)
         self.start_background_update()
         self.tray_icon = setup_tray_icon(self)
@@ -134,6 +132,20 @@ class GPUMonitorApp:
             label="Always on Top",
             command=self.toggle_always_on_top,
             variable=self.always_on_top_var,
+        )
+        self.compact_var = tk.BooleanVar(value=self.config.get("compact_cards", True))
+        view_menu.add_checkbutton(
+            label="Compact Multi-GPU Cards",
+            command=self.toggle_compact_cards,
+            variable=self.compact_var,
+        )
+        self.close_to_tray_var = tk.BooleanVar(
+            value=self.config.get("close_to_tray", False)
+        )
+        view_menu.add_checkbutton(
+            label="Close to Tray",
+            command=self.toggle_close_to_tray,
+            variable=self.close_to_tray_var,
         )
         view_menu.add_command(
             label="Refresh", command=self.manual_refresh, accelerator="F5"
@@ -171,8 +183,7 @@ class GPUMonitorApp:
         self.current_theme = DARK_THEME if self.config["dark_mode"] else LIGHT_THEME
         theme = self.current_theme
         self.root.configure(bg=theme["bg"])
-        if hasattr(self, "content_canvas"):
-            self.content_canvas.configure(bg=theme["bg"])
+        self._repaint_themed_widgets()
 
         style = ttk.Style()
         style.theme_use("clam")
@@ -189,7 +200,7 @@ class GPUMonitorApp:
         style.configure(
             "Title.TLabel",
             background=theme["bg"],
-            foreground=theme["accent"],
+            foreground=theme["accent_text"],
             font=("Segoe UI", 12, "bold"),
         )
         style.configure(
@@ -251,17 +262,20 @@ class GPUMonitorApp:
         )
         style.configure(
             "Treeview",
+            bordercolor=theme["card_border"],
+            lightcolor=theme["card_border"],
+            darkcolor=theme["card_border"],
             background=theme["tree_bg"],
             foreground=theme["tree_fg"],
             fieldbackground=theme["tree_bg"],
             borderwidth=0,
             relief="flat",
-            rowheight=26,
+            rowheight=self._row_height(),
         )
         style.configure(
             "Treeview.Heading",
             background=theme["card_bg"],
-            foreground=theme["accent"],
+            foreground=theme["accent_text"],
             borderwidth=0,
             relief="flat",
             font=("Segoe UI Semibold", 9),
@@ -288,30 +302,120 @@ class GPUMonitorApp:
             background=theme["separator"],
             relief="flat",
         )
+        for prefix, key in (("Ok", "accent"), ("Warn", "warn"), ("Crit", "crit")):
+            style.configure(
+                f"{prefix}.Horizontal.TProgressbar",
+                background=theme[key],
+                troughcolor=theme["card_bg"],
+                bordercolor=theme["card_border"],
+                lightcolor=theme[key],
+                darkcolor=theme[key],
+                thickness=6,
+            )
+        for name in ("TEntry", "TCombobox"):
+            style.configure(
+                name,
+                fieldbackground=theme["text_bg"],
+                foreground=theme["text_fg"],
+                insertcolor=theme["text_fg"],
+                arrowcolor=theme["text_fg"],
+                background=theme["card_bg"],
+                bordercolor=theme["card_border"],
+                lightcolor=theme["card_border"],
+                darkcolor=theme["card_border"],
+            )
         style.configure(
-            "Metric.Horizontal.TProgressbar",
-            background=theme["accent"],
-            troughcolor=theme["card_bg"],
+            "TScrollbar",
+            background=theme["card_bg"],
+            troughcolor=theme["bg"],
             bordercolor=theme["card_border"],
-            lightcolor=theme["accent"],
-            darkcolor=theme["accent"],
-            thickness=6,
+            lightcolor=theme["card_bg"],
+            darkcolor=theme["card_bg"],
+            arrowcolor=theme["muted"],
         )
+        style.map(
+            "TEntry",
+            fieldbackground=[("disabled", theme["card_bg"])],
+            foreground=[("disabled", theme["muted"])],
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", theme["text_bg"])],
+            foreground=[("readonly", theme["text_fg"])],
+            selectbackground=[("readonly", theme["text_bg"])],
+            selectforeground=[("readonly", theme["text_fg"])],
+        )
+        style.map("TScrollbar", background=[("disabled", theme["card_bg"])])
+        style.map("TCheckbutton", background=[("active", theme["hover_bg"])])
+        # The combobox drop-down list is a plain Tk listbox.
+        self.root.option_add("*TCombobox*Listbox.background", theme["text_bg"])
+        self.root.option_add("*TCombobox*Listbox.foreground", theme["text_fg"])
         style.configure("MainContainer.TFrame", background=theme["bg"])
 
-    def update_text_widget_colors(self) -> None:
-        theme = DARK_THEME if self.config["dark_mode"] else LIGHT_THEME
-        if "full_output_text" in self.labels:
-            self.labels["full_output_text"].config(
-                bg=theme["text_bg"], fg=theme["text_fg"]
+    def _ui_scale(self) -> float:
+        """Pixels per 96-DPI pixel, for sizes that fonts do not scale."""
+        try:
+            return max(1.0, self.root.winfo_fpixels("1i") / 96)
+        except (AttributeError, tk.TclError):
+            return 1.0
+
+    def _row_height(self) -> int:
+        try:
+            line = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+        except tk.TclError:
+            line = 16
+        return max(26, line + 8)
+
+    def _paint(self, widget: Any, **roles: str) -> Any:
+        """Colour a plain Tk widget by theme role and remember it for toggles."""
+        widget.configure(
+            **{option: self.current_theme[role] for option, role in roles.items()}
+        )
+        self.__dict__.setdefault("_themed", []).append((widget, roles))
+        return widget
+
+    def _repaint_themed_widgets(self) -> None:
+        for widget, roles in getattr(self, "_themed", []):
+            widget.configure(
+                **{option: self.current_theme[role] for option, role in roles.items()}
             )
 
     def toggle_theme(self) -> None:
         self.config["dark_mode"] = not self.config["dark_mode"]
         save_config(self.config)
         self.apply_theme()
-        self.update_text_widget_colors()
+        self._redraw_cards()
+        self.refresh_process_table(self.last_process_list, force=True)
+
+    def _redraw_cards(self) -> None:
+        """Rebuild the cards and refill them from the last sample."""
         self.rebuild_gpu_cards()
+        for gpu in self.current_gpus:
+            widgets = self.gpu_cards.get(gpu["index"])
+            if widgets:
+                self._update_gpu_card(widgets, gpu)
+        self._update_summary(self.current_gpus)
+
+    def toggle_compact_cards(self) -> None:
+        self.config["compact_cards"] = not self.config.get("compact_cards", True)
+        self.compact_var.set(self.config["compact_cards"])
+        save_config(self.config)
+        self._redraw_cards()
+
+    def toggle_close_to_tray(self) -> None:
+        self.config["close_to_tray"] = not self.config.get("close_to_tray", False)
+        self.close_to_tray_var.set(self.config["close_to_tray"])
+        save_config(self.config)
+
+    def on_window_close(self) -> None:
+        """Hide to the tray only when there is a visible icon to restore from."""
+        if (
+            self.config.get("close_to_tray")
+            and getattr(self.tray_icon, "visible", False) is True
+        ):
+            self.root.withdraw()
+            return
+        self.on_closing()
 
     def toggle_always_on_top(self) -> None:
         self.config["always_on_top"] = not self.config.get("always_on_top", False)
@@ -325,242 +429,104 @@ class GPUMonitorApp:
             self.graph_window = HistoryGraphWindow(self)
         self.graph_window.show()
 
-    def export_csv(self) -> None:
-        from tkinter import filedialog
-
-        filename = filedialog.asksaveasfilename(
-            defaultextension=".csv", filetypes=[("CSV files", "*.csv")]
-        )
-        if not filename:
-            return
-        try:
-            with open(filename, "w", newline="", encoding="utf-8") as f:
-                writer = csv.writer(f)
-                writer.writerow(
-                    [
-                        "Timestamp",
-                        "Utilization (%)",
-                        "Temperature (C)",
-                        "Power (W)",
-                        "Memory (%)",
-                    ]
-                )
-                for i in range(len(self.history_data["time"])):
-                    writer.writerow(
-                        [
-                            self.history_data["time"][i],
-                            self.history_data["utilization"][i],
-                            self.history_data["temperature"][i],
-                            self.history_data["power"][i],
-                            self.history_data["memory"][i],
-                        ]
-                    )
-            messagebox.showinfo("Success", f"Data exported to {filename}")
-        except OSError:
-            messagebox.showerror("Error", "Failed to export CSV.")
-
-    def export_json(self) -> None:
-        from tkinter import filedialog
-
-        filename = filedialog.asksaveasfilename(
-            defaultextension=".json", filetypes=[("JSON files", "*.json")]
-        )
-        if not filename:
-            return
-        try:
-            data = {
-                "export_time": datetime.now().isoformat(),
-                "gpu_name": self.labels["gpu"].cget("text"),
-                "data": [],
-            }
-            for i in range(len(self.history_data["time"])):
-                data["data"].append(
-                    {
-                        "timestamp": self.history_data["time"][i],
-                        "utilization": self.history_data["utilization"][i],
-                        "temperature": self.history_data["temperature"][i],
-                        "power": self.history_data["power"][i],
-                        "memory": self.history_data["memory"][i],
-                    }
-                )
-            with open(filename, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-            messagebox.showinfo("Success", f"Data exported to {filename}")
-        except OSError:
-            messagebox.showerror("Error", "Failed to export JSON.")
-
-    def sort_treeview(self, col: str) -> None:
-        if self.sort_column == col:
-            self.sort_reverse = not self.sort_reverse
-        else:
-            self.sort_column = col
-            self.sort_reverse = False
-
-        column_index = {"GPU": 0, "PID": 1, "Name": 2, "Memory": 3}.get(col)
-        if column_index is None:
-            return
-
-        tree = self.labels["proc_table"]
-        item_ids = list(tree.get_children(""))
-        ordered_item_ids = self._sort_process_rows(
-            item_ids,
-            column_index,
-            self.sort_reverse,
-            lambda item_id: tuple(str(value) for value in tree.item(item_id, "values")),
-        )
-        for index, item_id in enumerate(ordered_item_ids):
-            tree.move(item_id, "", index)
-
-    @staticmethod
-    def _sort_process_rows(
-        rows: list[Any],
-        column_index: int,
-        reverse: bool,
-        values_for: Callable[[Any], tuple[str, ...]],
-    ) -> list[Any]:
-        def sort_key(row: Any) -> tuple[int, Any]:
-            value = values_for(row)[column_index]
-            try:
-                return 0, float(value.split()[0])
-            except (ValueError, IndexError):
-                return 1, value.casefold()
-
-        return sorted(rows, key=sort_key, reverse=reverse)
-
-    def copy_selected_value(self, column_index: int) -> None:
-        selection = self.labels["proc_table"].selection()
-        if not selection:
-            return
-        values = self.labels["proc_table"].item(selection[0], "values")
-        if column_index >= len(values):
-            return
-        self.root.clipboard_clear()
-        self.root.clipboard_append(str(values[column_index]))
-        self.labels["status"].config(text=f"Copied: {values[column_index]}")
-
-    def end_selected_task(self) -> None:
-        selection = self.labels["proc_table"].selection()
-        if not selection:
-            return
-        values = self.labels["proc_table"].item(selection[0], "values")
-        if len(values) < 3:
-            return
-        pid, name = values[1], values[2]
-        if not messagebox.askyesno("End Task", f"End process {name} (PID {pid})?"):
-            return
-        try:
-            if platform.system() == "Windows":
-                subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/F"],
-                    check=True,
-                    capture_output=True,
-                )
-            else:
-                os.kill(int(pid), 9)
-            self.labels["status"].config(text=f"Ended process {pid}")
-        except (subprocess.SubprocessError, OSError) as exc:
-            messagebox.showerror("Error", f"Could not end task: {exc}")
-
     def init_gui(self) -> None:
-        theme = self.current_theme
-
-        # Top Header Banner
-        header_outer = tk.Frame(self.root, bg=theme["accent"], height=80)
-        header_outer.pack(fill="x", padx=0, pady=0)
-        header_outer.pack_propagate(False)
-
-        header_content = tk.Frame(header_outer, bg=theme["accent"])
-        header_content.pack(side="left", padx=20, pady=12)
-
-        gpu_title = tk.Label(
-            header_content,
-            text="NVIDIA GPU MONITOR",
-            font=("Segoe UI", 8, "bold"),
-            bg=theme["accent"],
-            fg="#c8d1dc",
+        self._build_header()
+        self._build_toolbar()
+        # Pack the status bar first so a short window cannot squeeze it out.
+        self._build_status_bar()
+        self._build_content()
+        self.gpu_cards_container = ttk.Frame(
+            self.cards_parent_frame, style="MainContainer.TFrame"
         )
-        gpu_title.pack(anchor="w")
+        self.gpu_cards_container.pack(fill="x", pady=(0, 10))
+        self._build_process_section(self.cards_parent_frame)
+        self._build_detail_panel()
+
+    def _build_header(self) -> None:
+        header = self._paint(tk.Frame(self.root), bg="accent")
+        header.pack(fill="x")
+        content = self._paint(tk.Frame(header), bg="accent")
+        content.pack(side="left", padx=20, pady=12)
+        self._paint(
+            tk.Label(content, text="NVIDIA GPU MONITOR", font=("Segoe UI", 8, "bold")),
+            bg="accent",
+            fg="header_muted",
+        ).pack(anchor="w")
 
         # Start with Detecting GPU... (never blocks the main thread on startup)
-        self.labels["gpu"] = tk.Label(
-            header_content,
-            text="Detecting GPU...",
-            font=("Segoe UI", 16, "bold"),
-            bg=theme["accent"],
-            fg="#ffffff",
+        self.labels["gpu"] = self._paint(
+            tk.Label(content, text="Detecting GPU...", font=("Segoe UI", 16, "bold")),
+            bg="accent",
+            fg="header_fg",
         )
         self.labels["gpu"].pack(anchor="w", pady=(2, 0))
 
-        btn_container = tk.Frame(header_outer, bg=theme["accent"])
-        btn_container.pack(side="right", padx=20, pady=12)
-
-        power_btn = tk.Button(
-            btn_container,
-            text="Power Settings",
-            bg=theme["button_bg"],
-            fg="#ffffff",
-            font=("Segoe UI Semibold", 9),
-            relief="flat",
-            borderwidth=1,
-            highlightthickness=0,
-            padx=16,
-            pady=6,
-            cursor="hand2",
-            command=lambda: open_power_limit_window(self),
-        )
-        power_btn.pack()
-
-        divider = tk.Frame(self.root, bg=theme["header_gradient_end"], height=3)
-        divider.pack(fill="x", padx=0, pady=0)
-
-        # Toolbar
-        toolbar = tk.Frame(self.root, bg=theme["bg"], height=38)
-        toolbar.pack(fill="x", padx=0, pady=0)
-        toolbar.pack_propagate(False)
-
-        toolbar_inner = tk.Frame(toolbar, bg=theme["bg"])
-        toolbar_inner.pack(side="left", padx=15, pady=6)
-
-        def make_toolbar_btn(text: str, cmd: Any, tooltip: str) -> tk.Button:
-            btn = tk.Button(
-                toolbar_inner,
-                text=text,
-                bg=theme["card_bg"],
-                fg=theme["accent"],
-                font=("Segoe UI", 8),
+        buttons = self._paint(tk.Frame(header), bg="accent")
+        buttons.pack(side="right", padx=20, pady=12)
+        self._paint(
+            tk.Button(
+                buttons,
+                text="Power Settings",
+                font=("Segoe UI Semibold", 9),
                 relief="flat",
                 borderwidth=1,
                 highlightthickness=0,
-                padx=12,
-                pady=3,
+                padx=16,
+                pady=6,
                 cursor="hand2",
-                command=cmd,
-                activebackground=theme["hover_bg"],
-                activeforeground=theme["accent"],
+                command=lambda: open_power_limit_window(self),
+            ),
+            bg="button_bg",
+            fg="button_fg",
+        ).pack()
+        self._paint(tk.Frame(self.root, height=3), bg="header_gradient_end").pack(
+            fill="x"
+        )
+
+    def _build_toolbar(self) -> None:
+        toolbar = self._paint(tk.Frame(self.root), bg="bg")
+        toolbar.pack(fill="x")
+        inner = self._paint(tk.Frame(toolbar), bg="bg")
+        inner.pack(side="left", padx=15, pady=6)
+        for text, command, tooltip in (
+            ("Refresh", self.manual_refresh, "Refresh now (F5)"),
+            ("Graphs", self.show_graphs, "Open graphs (Ctrl+G)"),
+            ("Theme", self.toggle_theme, "Toggle theme (Ctrl+D)"),
+        ):
+            button = self._paint(
+                tk.Button(
+                    inner,
+                    text=text,
+                    font=("Segoe UI", 8),
+                    relief="flat",
+                    borderwidth=1,
+                    highlightthickness=0,
+                    padx=12,
+                    pady=3,
+                    cursor="hand2",
+                    command=command,
+                ),
+                bg="card_bg",
+                fg="accent_text",
+                activebackground="hover_bg",
+                activeforeground="accent_text",
             )
-            btn.pack(side="left", padx=4)
-            create_tooltip(btn, tooltip)
-            return btn
+            button.pack(side="left", padx=4)
+            create_tooltip(button, tooltip)
 
-        make_toolbar_btn("Refresh", self.manual_refresh, "Refresh now (F5)")
-        make_toolbar_btn("Graphs", self.show_graphs, "Open graphs (Ctrl+G)")
-        make_toolbar_btn("Theme", self.toggle_theme, "Toggle theme (Ctrl+D)")
-
-        # Place GPU cards and process details inside a real scrollable canvas.
-        content_shell = tk.Frame(self.root, bg=theme["bg"])
-        content_shell.pack(fill="both", expand=True, padx=20, pady=(10, 0))
-        self.content_canvas = tk.Canvas(
-            content_shell,
-            bg=theme["bg"],
-            highlightthickness=0,
-            yscrollincrement=24,
+    def _build_content(self) -> None:
+        """Place GPU cards and process details inside a scrollable canvas."""
+        shell = self._paint(tk.Frame(self.root), bg="bg")
+        shell.pack(fill="both", expand=True, padx=20, pady=(10, 0))
+        self.content_canvas = self._paint(
+            tk.Canvas(shell, highlightthickness=0, yscrollincrement=24), bg="bg"
         )
         self.content_canvas.pack(side="left", fill="both", expand=True)
-        content_scrollbar = ttk.Scrollbar(
-            content_shell, orient="vertical", command=self.content_canvas.yview
+        scrollbar = ttk.Scrollbar(
+            shell, orient="vertical", command=self.content_canvas.yview
         )
-        content_scrollbar.pack(side="right", fill="y")
-        self.content_canvas.configure(yscrollcommand=content_scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        self.content_canvas.configure(yscrollcommand=scrollbar.set)
 
         self.cards_parent_frame = ttk.Frame(
             self.content_canvas, style="MainContainer.TFrame"
@@ -570,448 +536,62 @@ class GPUMonitorApp:
         )
         self.cards_parent_frame.bind("<Configure>", self._update_content_scrollregion)
         self.content_canvas.bind("<Configure>", self._resize_content_window)
-        self.content_canvas.bind("<MouseWheel>", self._scroll_content)
-        self.content_canvas.bind("<Button-4>", self._scroll_content)
-        self.content_canvas.bind("<Button-5>", self._scroll_content)
+        # Child widgets cover the canvas, so listen application-wide.
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.root.bind_all(sequence, self._scroll_content, add="+")
 
-        self.gpu_cards_container = ttk.Frame(
-            self.cards_parent_frame, style="MainContainer.TFrame"
-        )
-        self.gpu_cards_container.pack(fill="x", pady=(0, 10))
-
-        # Running Processes Section
-        proc_container = ttk.Frame(
-            self.cards_parent_frame, style="MainContainer.TFrame"
-        )
-        proc_container.pack(fill="both", expand=True, pady=(5, 10))
-
-        proc_header = ttk.Frame(proc_container, style="MainContainer.TFrame")
-        proc_header.pack(fill="x", pady=(5, 6))
-
-        self.labels["proc_label"] = ttk.Label(
-            proc_header, text="RUNNING PROCESSES", style="Title.TLabel"
-        )
-        self.labels["proc_label"].pack(side="left", anchor="w")
-
-        # Process filter search box
-        filter_box = ttk.Frame(proc_header, style="MainContainer.TFrame")
-        filter_box.pack(side="right")
-        ttk.Label(filter_box, text="Filter:", font=("Segoe UI", 9)).pack(
-            side="left", padx=(0, 5)
-        )
-        self.filter_entry_var = tk.StringVar()
-        self.filter_entry_var.trace_add("write", lambda *args: self.apply_proc_filter())
-        filter_entry = ttk.Entry(
-            filter_box, textvariable=self.filter_entry_var, width=18
-        )
-        filter_entry.pack(side="left")
-
-        proc_card = ttk.Frame(proc_container, style="Card.TFrame")
-        proc_card.pack(fill="both", expand=True)
-
-        proc_inner = ttk.Frame(proc_card, style="Card.TFrame")
-        proc_inner.pack(padx=10, pady=10, fill="both", expand=True)
-
-        self.labels["proc_table"] = ttk.Treeview(
-            proc_inner,
-            columns=("GPU", "PID", "Name", "Memory"),
-            show="headings",
-            height=6,
-        )
-        self.labels["proc_table"].heading(
-            "GPU", text="GPU", command=lambda: self.sort_treeview("GPU")
-        )
-        self.labels["proc_table"].heading(
-            "PID", text="PROCESS ID", command=lambda: self.sort_treeview("PID")
-        )
-        self.labels["proc_table"].heading(
-            "Name", text="APPLICATION NAME", command=lambda: self.sort_treeview("Name")
-        )
-        self.labels["proc_table"].heading(
-            "Memory", text="VRAM USAGE", command=lambda: self.sort_treeview("Memory")
-        )
-
-        self.labels["proc_table"].column("GPU", width=50, anchor="center")
-        self.labels["proc_table"].column("PID", width=90, anchor="center")
-        self.labels["proc_table"].column("Name", width=380, anchor="w")
-        self.labels["proc_table"].column("Memory", width=120, anchor="center")
-
-        self.proc_context = Menu(proc_inner, tearoff=0)
-        self.proc_context.add_command(
-            label="Copy PID", command=lambda: self.copy_selected_value(1)
-        )
-        self.proc_context.add_command(
-            label="Copy Name", command=lambda: self.copy_selected_value(2)
-        )
-        self.proc_context.add_separator()
-        self.proc_context.add_command(label="End Task", command=self.end_selected_task)
-
-        scrollbar = ttk.Scrollbar(
-            proc_inner, orient="vertical", command=self.labels["proc_table"].yview
-        )
-        self.labels["proc_table"].configure(yscrollcommand=scrollbar.set)
-        self.labels["proc_table"].pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-
-        self.labels["proc_table"].bind("<Motion>", self._on_process_tree_motion)
-
-        def show_context(event: tk.Event) -> None:
-            row = self.labels["proc_table"].identify_row(event.y)
-            if row:
-                self.labels["proc_table"].selection_set(row)
-            try:
-                self.proc_context.tk_popup(event.x_root, event.y_root)
-            finally:
-                self.proc_context.grab_release()
-
-        self.labels["proc_table"].bind("<Button-3>", show_context)
-
-        # Collapsible Full Output
-        def toggle_full_output() -> None:
-            if self.labels["full_output_frame"].winfo_ismapped():
-                self.labels["full_output_frame"].pack_forget()
-                self.labels["show_btn"].config(text="Show Detailed Output")
-            else:
-                self.labels["full_output_frame"].pack(
-                    fill="both", expand=True, pady=(5, 5)
-                )
-                self.labels["show_btn"].config(text="Hide Detailed Output")
-
+    def _build_detail_panel(self) -> None:
+        """Collapsible full nvidia-smi output."""
         self.labels["show_btn"] = ttk.Button(
             self.cards_parent_frame,
             text="Show Detailed Output",
-            command=toggle_full_output,
+            command=self.toggle_full_output,
         )
         self.labels["show_btn"].pack(pady=(4, 6))
-
         self.labels["full_output_frame"] = ttk.Frame(
             self.cards_parent_frame, style="Card.TFrame"
         )
-        text_inner = ttk.Frame(self.labels["full_output_frame"], style="Card.TFrame")
-        text_inner.pack(padx=10, pady=10, fill="both", expand=True)
-
-        self.labels["full_output_text"] = tk.Text(
-            text_inner,
+        inner = ttk.Frame(self.labels["full_output_frame"], style="Card.TFrame")
+        inner.pack(padx=10, pady=10, fill="both", expand=True)
+        text = tk.Text(
+            inner,
             height=10,
             width=90,
             font=("Consolas", 9),
             wrap="none",
-            bg=theme["text_bg"],
-            fg=theme["text_fg"],
             relief="flat",
             borderwidth=0,
             padx=8,
             pady=6,
+            state="disabled",
         )
-        self.labels["full_output_text"].pack(fill="both", expand=True)
-        self.labels["full_output_text"].config(state="disabled")
+        self.labels["full_output_text"] = self._paint(text, bg="text_bg", fg="text_fg")
+        text.pack(fill="both", expand=True)
 
-        # Status Bar
-        status_frame = tk.Frame(self.root, bg=theme["accent_light"], height=30)
-        status_frame.pack(side="bottom", fill="x")
-        status_frame.pack_propagate(False)
+    def toggle_full_output(self) -> None:
+        frame = self.labels["full_output_frame"]
+        if self._detail_visible:
+            self._detail_visible = False
+            frame.pack_forget()
+            self.labels["show_btn"].config(text="Show Detailed Output")
+            return
+        self._detail_visible = True
+        self._full_output_due = True
+        frame.pack(fill="both", expand=True, pady=(5, 5))
+        self.labels["show_btn"].config(text="Hide Detailed Output")
+        self.manual_refresh()
 
-        self.labels["status"] = tk.Label(
-            status_frame,
-            text="Initializing system...",
-            font=("Segoe UI", 8),
-            anchor="w",
-            bg=theme["accent_light"],
-            fg=theme["fg"],
-        )
-        self.labels["status"].pack(side="left", fill="x", expand=True, padx=20)
-
-    def create_gpu_metric_card(
-        self, parent: ttk.Frame, gpu_index: int, gpu_name: str, show_header: bool = True
-    ) -> dict[str, Any]:
-        """Create a dedicated UI card displaying metrics for an individual GPU."""
-        theme = self.current_theme
-        card_frame = ttk.Frame(parent, style="Card.TFrame")
-        card_frame.pack(fill="x", pady=(0, 8), padx=0)
-
-        card_widgets: dict[str, Any] = {"frame": card_frame}
-
-        if show_header:
-            header_bar = ttk.Frame(card_frame, style="Card.TFrame")
-            header_bar.pack(fill="x", padx=15, pady=(10, 4))
-
-            title_lbl = ttk.Label(
-                header_bar,
-                text=f"GPU {gpu_index}: {gpu_name}",
-                font=("Segoe UI", 10, "bold"),
-                style="Header.TLabel",
-            )
-            title_lbl.pack(side="left")
-
-            card_pwr_btn = tk.Button(
-                header_bar,
-                text="Power Limit",
-                bg=theme["card_bg"],
-                fg=theme["accent"],
-                font=("Segoe UI", 8),
-                relief="flat",
-                borderwidth=1,
-                cursor="hand2",
-                command=lambda idx=gpu_index: open_power_limit_window(
-                    self, initial_gpu_index=idx
-                ),
-            )
-            card_pwr_btn.pack(side="right")
-
-        inner = ttk.Frame(card_frame, style="Card.TFrame")
-        inner.pack(padx=12, pady=(4, 12), fill="x")
-
-        row1 = ttk.Frame(inner, style="Card.TFrame")
-        row1.pack(fill="x")
-
-        metrics_def = [
-            ("util", "GPU UTILIZATION", "Percentage of GPU compute being used", 100),
-            ("mem", "MEMORY USAGE", "VRAM used out of total available", 100),
-            ("temp", "TEMPERATURE", "GPU core temperature in Celsius", 100),
-            ("power", "POWER DRAW", "Current power consumption vs limit", 120),
-        ]
-
-        for i, (key, title, tooltip, max_val) in enumerate(metrics_def):
-            subcard = ttk.Frame(row1, style="Card.TFrame")
-            subcard.pack(
-                side="left", fill="both", expand=True, padx=(0 if i == 0 else 6, 0)
-            )
-
-            lbl = ttk.Label(subcard, text=title, style="Metric.TLabel")
-            lbl.pack(anchor="w")
-            create_tooltip(lbl, tooltip)
-
-            val_lbl = ttk.Label(subcard, text="--", style="Value.TLabel")
-            val_lbl.pack(anchor="w", pady=(2, 0))
-            card_widgets[key] = val_lbl
-
-            bar = ttk.Progressbar(
-                subcard,
-                style="Metric.Horizontal.TProgressbar",
-                mode="determinate",
-                maximum=max_val,
-            )
-            bar.pack(fill="x", pady=(4, 0))
-            card_widgets[f"{key}_bar"] = bar
-
-        row2 = ttk.Frame(inner, style="Card.TFrame")
-        row2.pack(fill="x", pady=(8, 0))
-
-        metrics2_def = [
-            ("fan", "FAN SPEED", "Cooling fan RPM percentage"),
-            ("clock_gpu", "GPU CLOCK", "Core processing frequency"),
-            ("clock_mem", "MEMORY CLOCK", "VRAM operating frequency"),
-        ]
-
-        for i, (key, title, tooltip) in enumerate(metrics2_def):
-            subcard2 = ttk.Frame(row2, style="Card.TFrame")
-            subcard2.pack(
-                side="left", fill="both", expand=True, padx=(0 if i == 0 else 6, 0)
-            )
-
-            lbl2 = ttk.Label(subcard2, text=title, style="Metric.TLabel")
-            lbl2.pack(anchor="w")
-            create_tooltip(lbl2, tooltip)
-
-            val_lbl2 = ttk.Label(subcard2, text="--", style="Value.TLabel")
-            val_lbl2.pack(anchor="w", pady=(2, 0))
-            card_widgets[key] = val_lbl2
-
-        return card_widgets
-
-    def create_combined_summary_card(self, parent: ttk.Frame) -> dict[str, Any]:
-        """Create a summary overview banner for multi-GPU systems."""
-        card_frame = ttk.Frame(parent, style="Card.TFrame")
-        card_frame.pack(fill="x", pady=(0, 10))
-
-        header = ttk.Frame(card_frame, style="Card.TFrame")
-        header.pack(fill="x", padx=15, pady=(8, 4))
-        ttk.Label(
-            header,
-            text="COMBINED OVERVIEW",
-            font=("Segoe UI", 10, "bold"),
-            style="Header.TLabel",
-        ).pack(side="left")
-
-        inner = ttk.Frame(card_frame, style="Card.TFrame")
-        inner.pack(padx=12, pady=(4, 10), fill="x")
-
-        summary_widgets: dict[str, Any] = {"frame": card_frame}
-        summary_defs = [
-            (
-                "combined_util",
-                "AVG UTILIZATION",
-                "Average compute utilization across all GPUs",
+    def _build_status_bar(self) -> None:
+        bar = self._paint(tk.Frame(self.root), bg="accent_light")
+        bar.pack(side="bottom", fill="x")
+        self.labels["status"] = self._paint(
+            tk.Label(
+                bar, text="Initializing system...", font=("Segoe UI", 8), anchor="w"
             ),
-            ("combined_mem", "TOTAL VRAM", "Combined VRAM allocated across all GPUs"),
-            ("combined_temp", "PEAK TEMP", "Highest core temperature among GPUs"),
-            ("combined_power", "TOTAL POWER", "Aggregate power draw of all GPUs"),
-        ]
-
-        for i, (key, title, tooltip) in enumerate(summary_defs):
-            subcard = ttk.Frame(inner, style="Card.TFrame")
-            subcard.pack(
-                side="left", fill="both", expand=True, padx=(0 if i == 0 else 6, 0)
-            )
-
-            lbl = ttk.Label(subcard, text=title, style="Metric.TLabel")
-            lbl.pack(anchor="w")
-            create_tooltip(lbl, tooltip)
-
-            val_lbl = ttk.Label(subcard, text="--", style="Value.TLabel")
-            val_lbl.pack(anchor="w", pady=(2, 0))
-            summary_widgets[key] = val_lbl
-
-        return summary_widgets
-
-    def rebuild_gpu_cards(self) -> None:
-        """Reconstruct GPU metric cards when GPUs are discovered or theme toggled."""
-        for child in self.gpu_cards_container.winfo_children():
-            child.destroy()
-
-        self.gpu_cards.clear()
-        metric_aliases = (
-            "util",
-            "util_bar",
-            "mem",
-            "mem_bar",
-            "temp",
-            "temp_bar",
-            "power",
-            "power_bar",
-            "fan",
-            "clock_gpu",
-            "clock_mem",
+            bg="accent_light",
+            fg="fg",
         )
-        for key in metric_aliases:
-            self.labels.pop(key, None)
-
-        gpus = self.current_gpus
-        if not gpus:
-            self.combined_widgets = {}
-            return
-
-        if len(gpus) > 1:
-            self.combined_widgets = self.create_combined_summary_card(
-                self.gpu_cards_container
-            )
-        else:
-            self.combined_widgets = {}
-
-        for gpu in gpus:
-            idx = gpu.get("index", 0)
-            name = gpu.get("name", f"GPU {idx}")
-            show_hdr = len(gpus) > 1
-            card_widgets = self.create_gpu_metric_card(
-                self.gpu_cards_container,
-                gpu_index=idx,
-                gpu_name=name,
-                show_header=show_hdr,
-            )
-            self.gpu_cards[idx] = card_widgets
-
-        # Keep aliases pointed at the first currently detected GPU card.
-        primary_widgets = next(iter(self.gpu_cards.values()), {})
-        for key, widget in primary_widgets.items():
-            if key != "frame":
-                self.labels[key] = widget
-
-    def apply_proc_filter(self) -> None:
-        """Filter running processes in the treeview based on user search query."""
-        self.proc_search_query = self.filter_entry_var.get().strip().lower()
-        self.refresh_process_table(self.last_process_list, force=True)
-
-    def refresh_process_table(
-        self, processes: list[dict[str, str]], force: bool = False
-    ) -> None:
-        """Update process treeview with optional filtering and striping."""
-        filtered = [
-            p
-            for p in processes
-            if not self.proc_search_query
-            or self.proc_search_query in p.get("name", "").lower()
-            or self.proc_search_query in p.get("pid", "").lower()
-        ]
-
-        selected_key: tuple[str, str, str] | None = None
-        selection = self.labels["proc_table"].selection()
-        if selection:
-            selected_values = self.labels["proc_table"].item(selection[0], "values")
-            if len(selected_values) >= 3:
-                selected_key = tuple(str(value) for value in selected_values[:3])
-
-        new_items = [
-            (
-                str(p.get("gpu", "0")),
-                str(p.get("pid", "")),
-                str(p.get("name", "")),
-                str(p.get("mem", "")),
-            )
-            for p in filtered
-        ]
-        if self.sort_column:
-            column_index = {"GPU": 0, "PID": 1, "Name": 2, "Memory": 3}.get(
-                self.sort_column
-            )
-            if column_index is not None:
-                new_items = self._sort_process_rows(
-                    new_items,
-                    column_index,
-                    self.sort_reverse,
-                    lambda row: row,
-                )
-
-        current_items = [
-            tuple(str(value) for value in self.labels["proc_table"].item(c)["values"])
-            for c in self.labels["proc_table"].get_children()
-        ]
-
-        if force or current_items != new_items:
-            self.hover_row = None
-            self.labels["proc_table"].delete(*self.labels["proc_table"].get_children())
-            theme = self.current_theme
-            self.labels["proc_table"].tag_configure(
-                "even", background=theme["tree_bg"], foreground=theme["tree_fg"]
-            )
-            self.labels["proc_table"].tag_configure(
-                "odd", background=theme["tree_alt_bg"], foreground=theme["tree_fg"]
-            )
-            self.labels["proc_table"].tag_configure(
-                "hover", background=theme["hover_bg"], foreground=theme["fg"]
-            )
-            selected_item: str | None = None
-            for idx, row in enumerate(new_items):
-                tag = "even" if idx % 2 == 0 else "odd"
-                item_id = self.labels["proc_table"].insert(
-                    "",
-                    "end",
-                    values=row,
-                    tags=(tag,),
-                )
-                if selected_key == row[:3]:
-                    selected_item = item_id
-            if selected_item is not None:
-                self.labels["proc_table"].selection_set(selected_item)
-
-    def _on_process_tree_motion(self, event: tk.Event) -> None:
-        tree = self.labels["proc_table"]
-        row = tree.identify_row(event.y)
-        if row == self.hover_row:
-            return
-        if self.hover_row:
-            try:
-                tags = [
-                    tag for tag in tree.item(self.hover_row, "tags") if tag != "hover"
-                ]
-                tree.item(self.hover_row, tags=tags)
-            except tk.TclError:
-                pass
-        self.hover_row = row
-        if row:
-            tags = list(tree.item(row, "tags"))
-            if "hover" not in tags:
-                tags.append("hover")
-            tree.item(row, tags=tags)
+        self.labels["status"].pack(side="left", fill="x", expand=True, padx=20, pady=6)
 
     def _update_content_scrollregion(self, _event: tk.Event | None = None) -> None:
         self.content_canvas.configure(scrollregion=self.content_canvas.bbox("all"))
@@ -1019,65 +599,83 @@ class GPUMonitorApp:
     def _resize_content_window(self, event: tk.Event) -> None:
         self.content_canvas.itemconfigure(self._cards_window, width=event.width)
 
-    def _scroll_content(self, event: tk.Event) -> str:
-        if getattr(event, "num", None) == 4:
-            self.content_canvas.yview_scroll(-1, "units")
-        elif getattr(event, "num", None) == 5:
-            self.content_canvas.yview_scroll(1, "units")
-        else:
-            self.content_canvas.yview_scroll(int(-event.delta / 120), "units")
+    def _scroll_content(self, event: tk.Event) -> str | None:
+        widget = event.widget
+        # Dialogs and other windows keep their own wheel behaviour.
+        if not str(widget).startswith(str(self.content_canvas)):
+            return None
+        scrollable = (
+            self.labels.get("proc_table"),
+            self.labels.get("full_output_text"),
+        )
+        if widget in scrollable and widget.yview() != (0.0, 1.0):
+            return None
+        if self.content_canvas.yview() != (0.0, 1.0):
+            up = getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0
+            self.content_canvas.yview_scroll(-1 if up else 1, "units")
         return "break"
 
     def check_alerts(self, gpus: list[dict[str, Any]]) -> None:
         """Check all GPUs against configured alert thresholds."""
         if not self.config.get("alert_enabled", True) or not PLYER_AVAILABLE:
+            self._reset_util_timers()
             return
 
-        current_time = time.time()
+        now = time.time()
         alert_temp = self.config.get("alert_temp", 80)
         alert_util = self.config.get("alert_util", 90)
+        high_since = self.__dict__.setdefault("_util_high_since", {})
+        for missing in set(high_since) - {gpu.get("index", 0) for gpu in gpus}:
+            del high_since[missing]
 
         for gpu in gpus:
             idx = gpu.get("index", 0)
             temp = gpu.get("temperature")
+            if temp is not None and temp >= alert_temp:
+                self._notify(
+                    f"temp_{idx}",
+                    now,
+                    f"GPU {idx} Temperature Alert",
+                    f"GPU {idx} is {temp}°C (threshold: {alert_temp}°C)",
+                )
+
             util = gpu.get("utilization")
-
-            temp_key = f"temp_{idx}"
+            if util is None or util < alert_util:
+                high_since.pop(idx, None)
+                continue
+            started = high_since.setdefault(idx, now)
             if (
-                temp is not None
-                and temp >= alert_temp
-                and current_time - self.last_alert_time.get(temp_key, 0) > 300
+                self.config.get("alert_util_enabled", False)
+                and now - started >= UTIL_ALERT_SUSTAIN_SECONDS
             ):
-                try:
-                    notification.notify(
-                        title=f"GPU {idx} Temperature Alert",
-                        message=f"GPU {idx} is {temp}°C (threshold: {alert_temp}°C)",
-                        app_name="NVIDIA-SMI Monitor",
-                        timeout=5,
-                    )
-                except (OSError, RuntimeError):
-                    pass
-                self.last_alert_time[temp_key] = current_time
+                self._notify(
+                    f"util_{idx}",
+                    now,
+                    f"GPU {idx} Utilization Alert",
+                    f"GPU {idx} has been at or above {alert_util}% for "
+                    f"{UTIL_ALERT_SUSTAIN_SECONDS} seconds",
+                )
 
-            util_key = f"util_{idx}"
-            if (
-                util is not None
-                and util >= alert_util
-                and current_time - self.last_alert_time.get(util_key, 0) > 300
-            ):
-                try:
-                    notification.notify(
-                        title=f"GPU {idx} Utilization Alert",
-                        message=(
-                            f"GPU {idx} utilization is {util:.1f}% "
-                            f"(threshold: {alert_util}%)"
-                        ),
-                        app_name="NVIDIA-SMI Monitor",
-                        timeout=5,
-                    )
-                except (OSError, RuntimeError):
-                    pass
-                self.last_alert_time[util_key] = current_time
+    def _reset_util_timers(self) -> None:
+        """A gap in readings ends any sustained-utilization interval."""
+        self.__dict__.pop("_util_high_since", None)
+
+    def _notify(self, key: str, now: float, title: str, message: str) -> None:
+        """Send one desktop notification per key every five minutes."""
+        if now - self.last_alert_time.get(key, 0) <= 300:
+            return
+        try:
+            notification.notify(
+                title=title,
+                message=message,
+                app_name="NVIDIA-SMI Monitor",
+                timeout=5,
+            )
+        except Exception:
+            # Backends raise their own types (for example DBusException); a
+            # failed notification must not stop the refresh loop.
+            pass
+        self.last_alert_time[key] = now
 
     def _publish_gpu_data_snapshot(self, snapshot: dict[str, Any]) -> None:
         """Atomically publish a complete cache snapshot from the worker."""
@@ -1127,22 +725,46 @@ class GPUMonitorApp:
 
         def background_worker() -> None:
             full_output_counter = 0
+            reader: NvmlReader | None = None
+            nvml_wait = 0
             while not self.stop_update:
                 with self._cache_lock:
                     refresh_generation = getattr(self, "_manual_refresh_generation", 0)
                 try:
-                    gpu_output, proc_output = get_nvidia_smi_output()
+                    data = None
+                    if getattr(self, "_use_nvml", False):
+                        if reader is None and nvml_wait == 0:
+                            reader = NvmlReader.create()
+                            nvml_wait = NVML_RETRY_CYCLES
+                        elif reader is None:
+                            nvml_wait -= 1
+                        if reader is not None:
+                            data = reader.read()
+                            if data is None:
+                                reader.close()
+                                reader = None
+                    if data is None:
+                        gpu_output, proc_output = get_nvidia_smi_output()
+                        gpus, processes = None, None
+                    else:
+                        gpu_output, proc_output = "", ""
+                        gpus, processes = data
                     snapshot: dict[str, Any] = {
                         "gpu_output": gpu_output,
                         "proc_output": proc_output,
+                        "gpus": gpus,
+                        "processes": processes,
                         "timestamp": datetime.now(),
                         "_refresh_generation": refresh_generation,
                     }
 
-                    fetch_full_output = full_output_counter == 0
-                    full_output_counter = (full_output_counter + 1) % 5
-                    if fetch_full_output:
-                        snapshot["full_output"] = get_full_output(timeout=5)
+                    if getattr(self, "_detail_visible", False):
+                        if getattr(self, "_full_output_due", False):
+                            self._full_output_due = False
+                            full_output_counter = 0
+                        if full_output_counter == 0:
+                            snapshot["full_output"] = get_full_output(timeout=5)
+                        full_output_counter = (full_output_counter + 1) % 5
                     self._publish_gpu_data_snapshot(snapshot)
                 except (subprocess.SubprocessError, OSError, ValueError) as exc:
                     self._publish_gpu_data_snapshot(
@@ -1156,6 +778,8 @@ class GPUMonitorApp:
                 wait_sec = self.config["refresh_rate"] / 1000
                 self.update_event.wait(timeout=wait_sec)
                 self.update_event.clear()
+            if reader is not None:
+                reader.close()
 
         self.update_thread = threading.Thread(target=background_worker, daemon=True)
         self.update_thread.start()
@@ -1186,6 +810,7 @@ class GPUMonitorApp:
             self._manual_refresh_pending = False
 
         if "error" in data_snapshot:
+            self._reset_util_timers()
             self.labels["gpu"].config(text=f"Error: {data_snapshot['error']}")
             self._schedule_gui_update(3000)
             return
@@ -1194,223 +819,100 @@ class GPUMonitorApp:
             self._schedule_gui_update(300)
             return
 
-        gpu_output = data_snapshot.get("gpu_output", "")
-        proc_output = data_snapshot.get("proc_output", "")
         timestamp = data_snapshot.get("timestamp", datetime.now())
-
-        if gpu_output.startswith("Error"):
-            self.labels["gpu"].config(text=gpu_output)
-            self.labels["status"].config(
-                text=f"Error at {timestamp.strftime('%H:%M:%S')}"
+        gpus = data_snapshot.get("gpus")
+        if gpus is None:
+            gpu_output = data_snapshot.get("gpu_output", "")
+            if gpu_output.startswith("Error"):
+                self._reset_util_timers()
+                self.labels["gpu"].config(text=gpu_output)
+                self.labels["status"].config(
+                    text=f"Error at {timestamp.strftime('%H:%M:%S')}"
+                )
+                self._schedule_gui_update(3000)
+                return
+            gpus = parse_gpu_metrics(gpu_output)
+            uuid_to_index = {
+                g["uuid"]: g["index"] for g in gpus if g.get("uuid") is not None
+            }
+            processes = parse_processes(
+                data_snapshot.get("proc_output", ""), uuid_to_index=uuid_to_index
             )
-            self._schedule_gui_update(3000)
-            return
-
-        # Clear any prior transient error once data is good
-        gpus = parse_gpu_metrics(gpu_output)
-
-        # Build UUID -> Index mapping for processes
-        uuid_to_idx = {g["uuid"]: g["index"] for g in gpus if g.get("uuid") is not None}
-        processes = parse_processes(proc_output, uuid_to_index=uuid_to_idx)
+        else:
+            processes = data_snapshot.get("processes") or []
         if not gpus:
             processes = []
         self.last_process_list = processes
+        self._sync_header_and_cards(gpus)
 
-        # Synchronize header label
-        if gpus:
-            if len(gpus) == 1:
-                self.labels["gpu"].config(text=gpus[0]["name"])
-            else:
-                self.labels["gpu"].config(
-                    text=f"{gpus[0]['name']} (+{len(gpus) - 1} more)"
-                )
-        else:
-            self.labels["gpu"].config(text="No NVIDIA GPUs detected")
-
-        # Synchronize GPU cards if indices changed
-        identity = tuple(
-            (gpu.get("index"), gpu.get("name"), gpu.get("uuid")) for gpu in gpus
-        )
-        existing_indices = set(self.gpu_cards.keys())
-        new_indices = {g["index"] for g in gpus}
-        identity_changed = identity != self.current_gpu_identity
-        self.current_gpus = [dict(gpu) for gpu in gpus]
-        self.current_gpu_identity = identity
-        if (
-            identity_changed
-            or existing_indices != new_indices
-            or (gpus and not self.gpu_cards)
-        ):
-            self.rebuild_gpu_cards()
-
+        time_str = timestamp.strftime("%H:%M:%S")
         if not gpus:
+            self._reset_util_timers()
             self.refresh_process_table(processes)
-            time_str = timestamp.strftime("%H:%M:%S")
             self.labels["status"].config(
                 text=f"No NVIDIA GPUs detected · Last checked {time_str}"
             )
             self._schedule_gui_update(self.config["refresh_rate"])
             return
 
-        # Update metrics for each individual GPU card
         for gpu in gpus:
-            idx = gpu["index"]
-            widgets = self.gpu_cards.get(idx)
-            if not widgets:
-                continue
-
-            util_val = gpu.get("utilization")
-            if util_val is not None:
-                widgets["util"].config(
-                    text=f"{util_val:.1f}%", foreground=color_for_percent(util_val)
-                )
-                widgets["util_bar"]["value"] = max(0, min(100, util_val))
-            else:
-                widgets["util"].config(text="N/A", foreground="gray")
-                widgets["util_bar"]["value"] = 0
-
-            mem_used = gpu.get("mem_used")
-            mem_total = gpu.get("mem_total")
-            mem_str, mem_pct = format_memory(mem_used, mem_total)
-            widgets["mem"].config(
-                text=mem_str,
-                foreground=color_for_percent(mem_pct if mem_used is not None else None),
-            )
-            widgets["mem_bar"]["value"] = max(0, min(100, mem_pct))
-
-            temp = gpu.get("temperature")
-            if temp is not None:
-                widgets["temp"].config(
-                    text=f"{temp}°C", foreground=color_for_temp(temp)
-                )
-                widgets["temp_bar"]["value"] = max(0, min(100, temp))
-            else:
-                widgets["temp"].config(text="N/A", foreground="gray")
-                widgets["temp_bar"]["value"] = 0
-
-            p_draw = gpu.get("power_draw")
-            p_limit = gpu.get("power_limit")
-            p_str, p_pct = format_power(p_draw, p_limit)
-            widgets["power"].config(
-                text=p_str, foreground=color_for_power(p_draw, p_limit)
-            )
-            widgets["power_bar"]["value"] = max(0, min(120, p_pct))
-
-            fan = gpu.get("fan_speed")
-            if fan is not None:
-                widgets["fan"].config(text=f"{fan:.0f}%", foreground="#3388ff")
-            else:
-                widgets["fan"].config(text="N/A", foreground="gray")
-
-            clk_g = gpu.get("clock_gpu")
-            widgets["clock_gpu"].config(
-                text=f"{clk_g:.0f} MHz" if clk_g is not None else "N/A",
-                foreground="purple",
-            )
-
-            clk_m = gpu.get("clock_mem")
-            widgets["clock_mem"].config(
-                text=f"{clk_m:.0f} MHz" if clk_m is not None else "N/A",
-                foreground="purple",
-            )
-
-        # Update combined summary if multi-GPU
-        if (
-            len(gpus) > 1
-            and hasattr(self, "combined_widgets")
-            and self.combined_widgets
-        ):
-            valid_utils = [
-                g["utilization"] for g in gpus if g.get("utilization") is not None
-            ]
-            avg_util = sum(valid_utils) / len(valid_utils) if valid_utils else None
-            self.combined_widgets["combined_util"].config(
-                text=f"{avg_util:.1f}%" if avg_util is not None else "N/A",
-                foreground=color_for_percent(avg_util),
-            )
-
-            tot_used = sum(g["mem_used"] for g in gpus if g.get("mem_used") is not None)
-            tot_mem = sum(
-                g["mem_total"] for g in gpus if g.get("mem_total") is not None
-            )
-            tot_str, tot_pct = format_memory(tot_used, tot_mem)
-            self.combined_widgets["combined_mem"].config(
-                text=tot_str, foreground=color_for_percent(tot_pct)
-            )
-
-            valid_temps = [
-                g["temperature"] for g in gpus if g.get("temperature") is not None
-            ]
-            max_temp = max(valid_temps) if valid_temps else None
-            self.combined_widgets["combined_temp"].config(
-                text=f"{max_temp}°C" if max_temp is not None else "N/A",
-                foreground=color_for_temp(max_temp),
-            )
-
-            valid_powers = [
-                g["power_draw"] for g in gpus if g.get("power_draw") is not None
-            ]
-            valid_caps = [
-                g["power_limit"] for g in gpus if g.get("power_limit") is not None
-            ]
-            tot_draw = sum(valid_powers) if valid_powers else None
-            tot_cap = sum(valid_caps) if valid_caps else None
-            tot_p_str, _ = format_power(tot_draw, tot_cap)
-            self.combined_widgets["combined_power"].config(
-                text=tot_p_str, foreground=color_for_power(tot_draw, tot_cap)
-            )
-
-        # Record one history row for each distinct GPU query result.
-        primary_gpu = gpus[0] if gpus else {}
-        self._record_history_sample(timestamp, primary_gpu)
-
+            widgets = self.gpu_cards.get(gpu["index"])
+            if widgets:
+                self._update_gpu_card(widgets, gpu)
+        self._update_summary(gpus)
+        self._record_history(timestamp, gpus)
         self.check_alerts(gpus)
         self.refresh_process_table(processes)
-
-        # Lazy update full text output if visible
-        if (
-            "full_output_text" in self.labels
-            and self.labels["full_output_text"].winfo_viewable()
-            and "full_output" in data_snapshot
-        ):
-            self.labels["full_output_text"].config(state="normal")
-            self.labels["full_output_text"].delete("1.0", tk.END)
-            self.labels["full_output_text"].insert("1.0", data_snapshot["full_output"])
-            self.labels["full_output_text"].config(state="disabled")
+        self._update_detail_output(data_snapshot.get("full_output"))
 
         rate_sec = self.config["refresh_rate"] / 1000
-        time_str = timestamp.strftime("%H:%M:%S")
         self.labels["status"].config(
             text=f"Last updated {time_str} · Refresh rate {rate_sec:.1f}s"
         )
-
-        if self.tray_icon and int(time.time()) % 2 == 0:
-            peak_u = max((g.get("utilization") or 0) for g in gpus) if gpus else 0
-            peak_t = max((g.get("temperature") or 0) for g in gpus) if gpus else 0
-            self.tray_icon.title = f"GPU: {peak_u:.0f}% | Temp: {peak_t}°C"
-
+        self._update_tray_title(gpus)
         self._schedule_gui_update(self.config["refresh_rate"])
 
-    def _record_history_sample(self, timestamp: datetime, gpu: dict[str, Any]) -> bool:
-        """Append a history sample once, preserving unsupported values as gaps."""
-        if timestamp == self.last_history_timestamp:
-            return False
+    def _sync_header_and_cards(self, gpus: list[dict[str, Any]]) -> None:
+        if not gpus:
+            self.labels["gpu"].config(text="No NVIDIA GPUs detected")
+        elif len(gpus) == 1:
+            self.labels["gpu"].config(text=gpus[0]["name"])
+        else:
+            self.labels["gpu"].config(text=f"{gpus[0]['name']} (+{len(gpus) - 1} more)")
 
-        self.history_data["time"].append(timestamp.strftime("%H:%M:%S"))
-        self.history_data["utilization"].append(gpu.get("utilization"))
-        self.history_data["temperature"].append(gpu.get("temperature"))
-        self.history_data["power"].append(gpu.get("power_draw"))
-
-        mem_used = gpu.get("mem_used")
-        mem_total = gpu.get("mem_total")
-        memory_percent = (
-            (mem_used / mem_total) * 100
-            if mem_used is not None and mem_total is not None and mem_total > 0
-            else None
+        identity = tuple(
+            (gpu.get("index"), gpu.get("name"), gpu.get("uuid")) for gpu in gpus
         )
-        self.history_data["memory"].append(memory_percent)
-        self.last_history_timestamp = timestamp
-        return True
+        identity_changed = identity != self.current_gpu_identity
+        indices_changed = set(self.gpu_cards) != {gpu["index"] for gpu in gpus}
+        self.current_gpus = [dict(gpu) for gpu in gpus]
+        self.current_gpu_identity = identity
+        if identity_changed or indices_changed:
+            self.rebuild_gpu_cards()
+
+    def _update_detail_output(self, output: str | None) -> None:
+        """Replace the full output only when it changed, keeping the scroll."""
+        widget = self.labels.get("full_output_text")
+        if widget is None or output is None or not widget.winfo_viewable():
+            return
+        if widget.get("1.0", "end-1c") == output:
+            return
+        vertical, horizontal = widget.yview()[0], widget.xview()[0]
+        widget.config(state="normal")
+        widget.delete("1.0", tk.END)
+        widget.insert("1.0", output)
+        widget.config(state="disabled")
+        widget.yview_moveto(vertical)
+        widget.xview_moveto(horizontal)
+
+    def _update_tray_title(self, gpus: list[dict[str, Any]]) -> None:
+        if not self.tray_icon:
+            return
+        peak_u = max((g.get("utilization") or 0) for g in gpus)
+        peak_t = max((g.get("temperature") or 0) for g in gpus)
+        title = f"GPU: {peak_u:.0f}% | Temp: {peak_t}°C"
+        if getattr(self.tray_icon, "title", None) != title:
+            self.tray_icon.title = title
 
     def _poll_tray_events(self) -> None:
         """Apply tray requests on Tk's main thread."""
@@ -1471,7 +973,21 @@ class GPUMonitorApp:
         self.root.destroy()
 
 
+def enable_dpi_awareness() -> None:
+    """Stop Windows from bitmap-stretching the window on scaled displays."""
+    if platform.system() != "Windows":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except (AttributeError, OSError):
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except (AttributeError, OSError):
+            pass
+
+
 def main() -> None:
+    enable_dpi_awareness()
     root = tk.Tk()
     _app = GPUMonitorApp(root)
     root.mainloop()
