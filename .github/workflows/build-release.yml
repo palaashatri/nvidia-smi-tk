@@ -72,6 +72,14 @@ jobs:
             exit 1
           }
 
+      - name: Launch the Windows executable
+        shell: pwsh
+        run: |
+          $process = Start-Process "dist/NVIDIA-SMI Monitor.exe" -PassThru
+          Start-Sleep -Seconds 10
+          if ($process.HasExited) { Write-Error "Executable exited with code $($process.ExitCode)"; exit 1 }
+          Stop-Process -Id $process.Id -Force
+
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
@@ -81,7 +89,9 @@ jobs:
 
   build-linux:
     needs: test-python
-    runs-on: ubuntu-latest
+    # Pinned: a PyInstaller binary needs at least the glibc of the machine that built it,
+    # so building on the newest image makes it fail to start on current distributions.
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -94,7 +104,7 @@ jobs:
       - name: Install Tk on Linux
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-tk
+          sudo apt-get install -y python3-tk xvfb
 
       - name: Install build and optional dependencies
         run: python -m pip install -r requirements.txt pyinstaller==6.16.0
@@ -107,6 +117,14 @@ jobs:
 
       - name: Verify Linux executable
         run: test -f dist/nvidia-smi-monitor
+
+      - name: Launch the Linux executable
+        run: |
+          set +e
+          timeout 10 xvfb-run -a ./dist/nvidia-smi-monitor
+          status=$?
+          # 124 means it was still running when the timeout stopped it.
+          test "$status" -eq 124
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4

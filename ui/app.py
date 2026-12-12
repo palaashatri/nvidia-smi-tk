@@ -36,7 +36,7 @@ from ui.process_table import ProcessTableMixin
 from ui.theme import DARK_THEME, LIGHT_THEME, create_tooltip
 from ui.tray import setup_tray_icon
 
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 # High utilization is normal in bursts; only alert when it persists.
 UTIL_ALERT_SUSTAIN_SECONDS = 60
 # After NVML fails, use nvidia-smi for this many refreshes before retrying.
